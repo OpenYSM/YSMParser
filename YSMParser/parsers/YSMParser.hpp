@@ -3,6 +3,45 @@
 #include <memory>
 #include <vector>
 #include <filesystem>
+#include <cstdio>
+#include <utility>
+
+namespace ParserLog {
+	inline thread_local std::vector<std::string>* sink = nullptr;
+	inline thread_local std::vector<std::string>* notes = nullptr;
+
+	inline void warn(std::string message) {
+		if (sink != nullptr) {
+			sink->push_back(std::move(message));
+			return;
+		}
+		std::fprintf(stderr, "[Warning] %s\n", message.c_str());
+	}
+
+	inline void info(std::string message) {
+		if (notes != nullptr) {
+			notes->push_back(std::move(message));
+		}
+	}
+
+	class Scope {
+	public:
+		Scope(std::vector<std::string>& warnings, std::vector<std::string>& details)
+			: m_previousSink(sink), m_previousNotes(notes) {
+			sink = &warnings;
+			notes = &details;
+		}
+		Scope(const Scope&) = delete;
+		Scope& operator=(const Scope&) = delete;
+		~Scope() {
+			sink = m_previousSink;
+			notes = m_previousNotes;
+		}
+	private:
+		std::vector<std::string>* m_previousSink;
+		std::vector<std::string>* m_previousNotes;
+	};
+}
 
 class YSMParser {
 public:

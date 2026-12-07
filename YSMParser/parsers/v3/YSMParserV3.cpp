@@ -91,8 +91,10 @@ namespace Images {
 	// 统一的图像元数据异常校验与输出函数
 	inline static void validateImageMetadata(const std::string& name, size_t offset, uint32_t imageFormat, uint32_t frameCount) {
 		if (!isKnownImageFormat(imageFormat) || frameCount == 0) {
-			fprintf(stderr, "[Warning] Unexpected image metadata for '%s' at 0x%08zX: format=%u, frame_count=%u\n",
+			char message[512];
+			snprintf(message, sizeof(message), "Unexpected image metadata for '%s' at 0x%08zX: format=%u, frame_count=%u",
 				name.c_str(), offset, imageFormat, frameCount);
+			ParserLog::warn(message);
 		}
 	}
 
@@ -913,7 +915,7 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		model.scriptPreAnimation.push_back(reader.readString());
 	}
 	if (!model.scriptVariables.empty() || !model.scriptInitialize.empty() || !model.scriptPreAnimation.empty()) {
-		fprintf(stderr, "[Warning] Geometry scripts of '%s' are not exported\n", model.description.identifier.c_str());
+		ParserLog::warn("Geometry scripts of '" + model.description.identifier + "' are not exported");
 	}
 
 
@@ -2813,6 +2815,7 @@ void YSMParserV3::parse()
 
 	// Start Parse Files
 	std::cout << "Start Parse Files (format = " << m_format << ")\n";
+	ParserLog::info("format " + std::to_string(m_format));
 	size_t offset = 0;
 
 	deserialize(m_decompressed.data(), m_decompressed.size());
@@ -2836,7 +2839,7 @@ static void saveFile(const std::filesystem::path& filePath, const std::vector<ui
 			<< "  (" << data.size() << " bytes)" << std::endl;
 	}
 	else {
-		std::cerr << "Failed to open file: " << PathUtils::path_to_utf8(filePath) << std::endl;
+		ParserLog::warn("Failed to open file: " + PathUtils::path_to_utf8(filePath));
 		throw ParserPathNotSupported();
 	}
 }

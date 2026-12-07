@@ -109,7 +109,7 @@ void YSMParserV1::saveToDirectory(std::string output_directory)
             outFile.close();
         }
         else {
-            std::cerr << "Failed to open file for writing: " << PathUtils::path_to_utf8(filePath) << std::endl;
+            ParserLog::warn("Failed to open file for writing: " + PathUtils::path_to_utf8(filePath));
         }
     }
 }

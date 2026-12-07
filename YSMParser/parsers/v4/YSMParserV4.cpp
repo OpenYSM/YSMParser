@@ -1126,6 +1126,7 @@ void YSMParserV4::parse() {
 	m_properties.clear();
 
 	readContainer();
+	ParserLog::info("container " + m_version + ", schema " + m_schema + ", " + std::to_string(m_chunks.size()) + " chunks");
 	if (isVerbose()) {
 		std::cout << "Container version " << m_version << ", schema " << m_schema << ", " << m_chunks.size() << " chunk(s)\n";
 	}
@@ -1224,7 +1225,7 @@ void YSMParserV4::parse() {
 	}
 
 	for (const auto& warning : m_warnings) {
-		std::cerr << "[Warning] " << warning << '\n';
+		ParserLog::warn(warning);
 	}
 }
 
@@ -1238,7 +1239,7 @@ void YSMParserV4::saveToDirectory(std::string output_directory) {
 		}
 		std::ofstream output(path, std::ios::out | std::ios::binary);
 		if (!output.is_open()) {
-			std::cerr << "Failed to open file: " << PathUtils::path_to_utf8(path) << std::endl;
+			ParserLog::warn("Failed to open file: " + PathUtils::path_to_utf8(path));
 			throw ParserPathNotSupported();
 		}
 		output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
