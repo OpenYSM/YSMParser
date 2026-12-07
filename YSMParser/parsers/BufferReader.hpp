@@ -1,4 +1,5 @@
 #pragma once
+#include "YSMParser.hpp"
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -114,17 +115,16 @@ struct BufferReader {
 
 	std::vector<uint8_t> readByteSequence() {
 		uint32_t len = readVarint();
-		printf("len=%i\n", len);
+		ParserLog::tracef("len=%i\n", len);
 		if (offset + len > size) {
 			throw ParserIndexOutOfBoundException();
 		}
 
 		if (len == 0) return {};
-		std::vector<uint8_t> s(len, 0);
-		std::copy(data + offset, data + offset + len, s.begin());
+		std::vector<uint8_t> s(data + offset, data + offset + len);
 		offset += len;
 
-		printf("Last element: 0x%02X\n", s.back());
+		ParserLog::tracef("Last element: 0x%02X\n", s.back());
 
 		return s;
 	}
@@ -139,7 +139,7 @@ struct BufferReader {
 		std::copy(data + offset, data + offset + len, s.begin());
 		offset += len;
 
-		printf("Last element: 0x%02X\n", s.back());
+		ParserLog::tracef("Last element: 0x%02X\n", s.back());
 
 		return s;
 	}

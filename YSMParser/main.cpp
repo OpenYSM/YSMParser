@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -454,9 +455,14 @@ public:
     ScopedStdoutSilencer& operator=(const ScopedStdoutSilencer&) = delete;
 
     ~ScopedStdoutSilencer() {
+        release();
+    }
+
+    void release() {
         if (!enabled_) {
             return;
         }
+        enabled_ = false;
 
         std::fflush(stdout);
         if (duplicated_stdout_fd_ != -1) {
@@ -649,6 +655,18 @@ private:
     int default_attributes_ = -1;
 };
 
+struct BatchSummary {
+    std::size_t completed = 0;
+    std::size_t failed = 0;
+    std::size_t warned_files = 0;
+    std::size_t warnings = 0;
+    uintmax_t bytes = 0;
+    ExportStats exported;
+    std::vector<std::pair<std::string, std::string>> failures;
+    std::vector<std::string> unfinished;
+    std::size_t emitted = 0;
+};
+
 class BatchView {
 public:
     BatchView(Terminal& terminal, std::size_t total, std::size_t worker_count, std::size_t name_columns, bool list_all, bool trace)
@@ -658,7 +676,7 @@ public:
           name_columns_(name_columns),
           list_all_(list_all),
           trace_(trace),
-          live_(terminal.interactive() && !trace && YSM_WASM_TARGET == 0),
+          live_(terminal.interactive() && YSM_WASM_TARGET == 0),
           stacked_(live_ && terminal.can_move_cursor()),
           started_at_(std::chrono::steady_clock::now()) {
     }
@@ -723,14 +741,29 @@ public:
         }
     }
 
-    ExportStats exported() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return exported_;
+    bool live() const {
+        return live_;
     }
 
-    std::size_t emitted_lines() {
+    void trace(std::string_view text) {
         std::lock_guard<std::mutex> lock(mutex_);
-        return emitted_;
+        if (!text.empty() && text.back() == '\r') {
+            text.remove_suffix(1);
+        }
+        emit_locked({ Line{ { Tone::Plain, clean(std::string(text)) } } });
+    }
+
+    BatchSummary summary() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return summary_locked();
+    }
+
+    BatchSummary interrupt() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ticking_ = false;
+        flush_locked(false);
+        closed_ = true;
+        return summary_locked();
     }
 
     void finish(std::size_t worker, const FileReport& report) {
@@ -738,6 +771,13 @@ public:
         ++completed_;
         bytes_ += report.size_bytes;
         exported_.add(report.exported);
+        warnings_ += report.warnings.size();
+        if (!report.warnings.empty()) {
+            ++warned_files_;
+        }
+        if (!report.success) {
+            failures_.emplace_back(report.name, report.error_message);
+        }
         if (worker < slots_.size()) {
             slots_[worker].busy = false;
         }
@@ -837,8 +877,26 @@ private:
         }
     }
 
+    BatchSummary summary_locked() const {
+        BatchSummary result;
+        result.completed = completed_;
+        result.failed = failed_;
+        result.warned_files = warned_files_;
+        result.warnings = warnings_;
+        result.bytes = bytes_;
+        result.exported = exported_;
+        result.failures = failures_;
+        result.emitted = emitted_;
+        for (const Slot& slot : slots_) {
+            if (slot.busy) {
+                result.unfinished.push_back(slot.name);
+            }
+        }
+        return result;
+    }
+
     void emit_locked(const std::vector<Line>& lines) {
-        if (lines.empty()) {
+        if (lines.empty() || closed_) {
             return;
         }
         emitted_ += lines.size();
@@ -854,6 +912,9 @@ private:
     }
 
     void flush_locked(bool redraw) {
+        if (closed_) {
+            return;
+        }
         terminal_.begin_frame();
         if (!pending_.empty() || !redraw) {
             erase_locked();
@@ -1122,6 +1183,10 @@ private:
     std::size_t emitted_ = 0;
     std::size_t drawn_rows_ = 0;
     bool ticking_ = false;
+    bool closed_ = false;
+    std::size_t warned_files_ = 0;
+    std::size_t warnings_ = 0;
+    std::vector<std::pair<std::string, std::string>> failures_;
     std::size_t drawn_columns_ = kFallbackColumns;
     std::string drawn_signature_;
     std::vector<Line> pending_;
@@ -1129,6 +1194,73 @@ private:
 
 Line field(const std::string& label, const std::string& value, Tone tone = Tone::Plain) {
     return Line{ { Tone::Dim, "  " + pad_right(label, 10) }, { tone, value } };
+}
+
+bool is_break_glyph(char32_t code) {
+    return code == ' ' || code == ',' || code == '|' || code == '/' || code == '\\';
+}
+
+std::vector<std::string> wrap_text(std::string_view text, std::size_t width) {
+    std::vector<std::string> lines;
+    std::size_t line_start = 0;
+    std::size_t columns = 0;
+    std::size_t break_at = std::string_view::npos;
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const Glyph glyph = next_glyph(text, offset);
+        const std::size_t glyph_columns = glyph_width(glyph.code).columns;
+        if (columns + glyph_columns > width && offset > line_start) {
+            const std::size_t cut = break_at != std::string_view::npos && break_at > line_start ? break_at : offset;
+            std::string_view piece = text.substr(line_start, cut - line_start);
+            while (!piece.empty() && piece.back() == ' ') {
+                piece.remove_suffix(1);
+            }
+            lines.emplace_back(piece);
+            line_start = cut;
+            while (line_start < text.size() && text[line_start] == ' ') {
+                ++line_start;
+            }
+            offset = line_start;
+            columns = 0;
+            break_at = std::string_view::npos;
+            continue;
+        }
+        columns += glyph_columns;
+        offset += glyph.length;
+        if (is_break_glyph(glyph.code)) {
+            break_at = offset;
+        }
+    }
+    if (line_start < text.size() || lines.empty()) {
+        lines.emplace_back(text.substr(line_start));
+    }
+    return lines;
+}
+
+void print_wrapped(Terminal& terminal, std::size_t indent, const std::string& text, Tone tone = Tone::Plain) {
+    const std::string padding(indent, ' ');
+    const std::size_t columns = terminal.columns();
+    if (!terminal.interactive() || columns <= indent + kMinNameColumns) {
+        terminal.print(Line{ { Tone::Plain, padding }, { tone, text } });
+        return;
+    }
+    for (const std::string& piece : wrap_text(text, columns - 1 - indent)) {
+        terminal.print(Line{ { Tone::Plain, padding }, { tone, piece } });
+    }
+}
+
+void print_field(Terminal& terminal, const std::string& label, const std::string& value, Tone tone = Tone::Plain) {
+    constexpr std::size_t kValueColumn = 12;
+    const std::size_t columns = terminal.columns();
+    if (!terminal.interactive() || columns <= kValueColumn + kMinNameColumns) {
+        terminal.print(field(label, value, tone));
+        return;
+    }
+    const std::vector<std::string> pieces = wrap_text(value, columns - 1 - kValueColumn);
+    terminal.print(field(label, pieces.front(), tone));
+    for (std::size_t index = 1; index < pieces.size(); ++index) {
+        terminal.print(Line{ { Tone::Plain, std::string(kValueColumn, ' ') }, { tone, pieces[index] } });
+    }
 }
 
 } // namespace
@@ -1154,7 +1286,7 @@ int main(int argc, char** argv) {
         ->required();
     app.add_flag("-v,--verbose", verbose, "List every file with its format, stage timings and exported files (default).");
     app.add_flag("-q,--quiet", quiet, "Only list files with warnings or failures.");
-    app.add_flag("--trace", trace, "Print the raw parser trace to stdout (forces --threads 1).");
+    app.add_flag("--trace", trace, "Print the raw parser trace (forces --threads 1).");
     app.add_flag("-d,--debug", debug, "Export all binary products (Only for V3).");
     app.add_flag("-f,--format", formatJson, "Format all json (Only for V3).");
     app.add_option("-j,--threads", requested_threads, "Number of files to process in parallel. 0 = auto.");
@@ -1212,10 +1344,10 @@ int main(int argc, char** argv) {
             worker_count = 1;
         }
 
-        err.print(field("Input", PathUtils::path_to_utf8(input_root)));
-        err.print(field("Output", PathUtils::path_to_utf8(output_root)));
-        err.print(field("Files", std::to_string(tasks.size()) + "  (" + std::to_string(worker_count)
-            + (worker_count == 1 ? " thread)" : " threads)")));
+        print_field(err, "Input", PathUtils::path_to_utf8(input_root));
+        print_field(err, "Output", PathUtils::path_to_utf8(output_root));
+        print_field(err, "Files", std::to_string(tasks.size()) + "  (" + std::to_string(worker_count)
+            + (worker_count == 1 ? " thread)" : " threads)"));
         err.write("\n");
 
         std::size_t name_columns = kMinNameColumns;
@@ -1249,6 +1381,20 @@ int main(int argc, char** argv) {
                 stage_start = now;
             };
 
+            std::string trace_partial;
+            std::function<void(std::string_view)> trace_relay = [&](std::string_view text) {
+                trace_partial.append(text);
+                std::size_t start = 0;
+                for (std::size_t end = trace_partial.find('\n'); end != std::string::npos; end = trace_partial.find('\n', start)) {
+                    view.trace(std::string_view(trace_partial).substr(start, end - start));
+                    start = end + 1;
+                }
+                trace_partial.erase(0, start);
+            };
+            if (trace && view.live()) {
+                ParserLog::trace_sink = &trace_relay;
+            }
+
             {
                 ParserLog::Scope log_scope(report.warnings, report.notes);
                 try {
@@ -1278,6 +1424,11 @@ int main(int argc, char** argv) {
                 }
             }
 
+            ParserLog::trace_sink = nullptr;
+            if (!trace_partial.empty()) {
+                view.trace(trace_partial);
+            }
+
             if (!report.success) {
                 close_stage(report.parse_seconds);
             }
@@ -1288,12 +1439,92 @@ int main(int argc, char** argv) {
             view.finish(worker, report);
         };
 
+        auto print_report = [&](const BatchSummary& summary, bool interrupted) {
+            const double batch_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch_start).count();
+            const std::size_t succeeded = summary.completed - summary.failed;
+
+            err.flush();
+            if (summary.emitted != 0) {
+                out.write("\n");
+            }
+            print_field(out, "Total", std::to_string(tasks.size()));
+            if (interrupted) {
+                print_field(out, "Stopped", "interrupted after " + std::to_string(summary.completed) + " file(s), "
+                    + std::to_string(summary.unfinished.size()) + " unfinished, "
+                    + std::to_string(tasks.size() - summary.completed - summary.unfinished.size()) + " not started", Tone::Warn);
+            }
+            print_field(out, "Success", std::to_string(succeeded), succeeded != 0 ? Tone::Good : Tone::Plain);
+            print_field(out, "Failed", std::to_string(summary.failed), summary.failed != 0 ? Tone::Bad : Tone::Plain);
+            if (summary.warnings != 0) {
+                print_field(out, "Warnings", std::to_string(summary.warnings) + " in " + std::to_string(summary.warned_files) + " file(s)", Tone::Warn);
+            }
+            if (summary.exported.total != 0) {
+                print_field(out, "Exported", describe_output(summary.exported));
+            }
+            print_field(out, "Time", format_seconds(batch_seconds));
+            if (summary.completed != 0) {
+                print_field(out, "Speed", format_file_rate(summary.completed, batch_seconds) + ", " + format_byte_rate(summary.bytes, batch_seconds));
+            }
+            print_field(out, "Output", PathUtils::path_to_utf8(output_root));
+
+            if (interrupted && !summary.unfinished.empty()) {
+                out.write("\n");
+                out.print(Line{ { Tone::Warn, "  Unfinished files" } });
+                std::size_t listed = 0;
+                for (const std::string& name : summary.unfinished) {
+                    if (listed == kMaxListedFailures) {
+                        out.print(Line{ { Tone::Dim, "    ... " + std::to_string(summary.unfinished.size() - listed) + " more" } });
+                        break;
+                    }
+                    print_wrapped(out, 4, clean(name));
+                    ++listed;
+                }
+            }
+
+            if (summary.failed != 0 && summary.emitted > kSummaryListThreshold) {
+                out.write("\n");
+                out.print(Line{ { Tone::Bad, "  Failed files" } });
+                std::size_t listed = 0;
+                for (const auto& [name, message] : summary.failures) {
+                    if (listed == kMaxListedFailures) {
+                        out.print(Line{ { Tone::Dim, "    ... " + std::to_string(summary.failures.size() - listed) + " more" } });
+                        break;
+                    }
+                    print_wrapped(out, 4, clean(name));
+                    print_wrapped(out, 8, clean(message), Tone::Dim);
+                    ++listed;
+                }
+            }
+            out.flush();
+        };
+
         {
             std::unique_ptr<ScopedStdoutSilencer> quiet_stdout;
-            if (!trace) {
+            if (!trace || view.live()) {
                 quiet_stdout = std::make_unique<ScopedStdoutSilencer>(true);
             }
 
+            PlatformCompat::prefer_performance_cores();
+            PlatformCompat::install_interrupt_handler();
+            std::atomic<bool> batch_done{ false };
+            std::thread watcher;
+#if !YSM_WASM_TARGET
+            watcher = std::thread([&]() {
+                while (!batch_done.load()) {
+                    if (PlatformCompat::interrupt_requested.load()) {
+                        const BatchSummary summary = view.interrupt();
+                        if (quiet_stdout) {
+                            quiet_stdout->release();
+                        }
+                        print_report(summary, true);
+                        std::fflush(stdout);
+                        std::fflush(stderr);
+                        std::_Exit(130);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                }
+            });
+#endif
             view.start();
 
             if (worker_count == 1) {
@@ -1302,6 +1533,12 @@ int main(int argc, char** argv) {
                 }
             }
             else {
+                std::vector<std::size_t> schedule(tasks.size());
+                std::iota(schedule.begin(), schedule.end(), std::size_t{ 0 });
+                std::stable_sort(schedule.begin(), schedule.end(), [&](std::size_t left, std::size_t right) {
+                    return tasks[left].size_bytes > tasks[right].size_bytes;
+                });
+
                 std::atomic<std::size_t> next_index{ 0 };
                 std::vector<std::thread> workers;
                 workers.reserve(worker_count);
@@ -1309,11 +1546,11 @@ int main(int argc, char** argv) {
                 for (unsigned int worker = 0; worker < worker_count; ++worker) {
                     workers.emplace_back([&, worker]() {
                         while (true) {
-                            const std::size_t index = next_index.fetch_add(1);
-                            if (index >= tasks.size()) {
+                            const std::size_t position = next_index.fetch_add(1);
+                            if (position >= schedule.size()) {
                                 break;
                             }
-                            process_task(worker, index);
+                            process_task(worker, schedule[position]);
                         }
                     });
                 }
@@ -1323,67 +1560,14 @@ int main(int argc, char** argv) {
                 }
             }
 
+            batch_done.store(true);
+            if (watcher.joinable()) {
+                watcher.join();
+            }
             view.stop();
         }
 
-        std::size_t succeeded = 0;
-        std::size_t failed = 0;
-        std::size_t warned_files = 0;
-        std::size_t warning_count = 0;
-        uintmax_t total_bytes = 0;
-        for (const FileReport& report : reports) {
-            total_bytes += report.size_bytes;
-            if (report.success) {
-                ++succeeded;
-            }
-            else {
-                ++failed;
-            }
-            if (!report.warnings.empty()) {
-                ++warned_files;
-                warning_count += report.warnings.size();
-            }
-        }
-
-        const double batch_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch_start).count();
-
-        err.flush();
-        if (view.emitted_lines() != 0) {
-            out.write("\n");
-        }
-        out.print(field("Total", std::to_string(reports.size())));
-        out.print(field("Success", std::to_string(succeeded), succeeded != 0 ? Tone::Good : Tone::Plain));
-        out.print(field("Failed", std::to_string(failed), failed != 0 ? Tone::Bad : Tone::Plain));
-        if (warning_count != 0) {
-            out.print(field("Warnings", std::to_string(warning_count) + " in " + std::to_string(warned_files) + " file(s)", Tone::Warn));
-        }
-        if (const ExportStats exported = view.exported(); exported.total != 0) {
-            out.print(field("Exported", describe_output(exported)));
-        }
-        out.print(field("Time", format_seconds(batch_seconds)));
-        if (!reports.empty()) {
-            out.print(field("Speed", format_file_rate(reports.size(), batch_seconds) + ", " + format_byte_rate(total_bytes, batch_seconds)));
-        }
-        out.print(field("Output", PathUtils::path_to_utf8(output_root)));
-
-        if (failed != 0 && view.emitted_lines() > kSummaryListThreshold) {
-            out.write("\n");
-            out.print(Line{ { Tone::Bad, "  Failed files" } });
-            std::size_t listed = 0;
-            for (const FileReport& report : reports) {
-                if (report.success) {
-                    continue;
-                }
-                if (listed == kMaxListedFailures) {
-                    out.print(Line{ { Tone::Dim, "    ... " + std::to_string(failed - listed) + " more" } });
-                    break;
-                }
-                out.print(Line{ { Tone::Plain, "    " + clean(report.name) } });
-                out.print(Line{ { Tone::Dim, "        " + clean(report.error_message) } });
-                ++listed;
-            }
-        }
-        out.flush();
+        print_report(view.summary(), false);
     }
     catch (const std::exception& e) {
         err.print(Line{ { Tone::Bad, "error" }, { Tone::Plain, std::string(": ") + e.what() } });

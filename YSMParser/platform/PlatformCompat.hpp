@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -173,6 +175,41 @@ inline int console_columns(FILE* stream) {
         return 0;
     }
     return size.ws_col;
+#endif
+}
+
+inline std::atomic<bool> interrupt_requested{ false };
+
+#if defined(_WIN32)
+inline BOOL WINAPI handle_console_control(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) {
+        interrupt_requested.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+#elif !defined(__EMSCRIPTEN__)
+inline void handle_interrupt_signal(int) {
+    interrupt_requested.store(true);
+}
+#endif
+
+inline void install_interrupt_handler() {
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(nullptr, FALSE);
+    SetConsoleCtrlHandler(handle_console_control, TRUE);
+#elif !defined(__EMSCRIPTEN__)
+    std::signal(SIGINT, handle_interrupt_signal);
+#endif
+}
+
+inline void prefer_performance_cores() {
+#if defined(_WIN32) && defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION)
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
 #endif
 }
 

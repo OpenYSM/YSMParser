@@ -35,6 +35,7 @@
 #include "../BufferReader.hpp"
 #include "../CubeRestore.hpp"
 #include "../../algorithms/CryptoAlgorithms.hpp"
+#include <charconv>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -57,6 +58,64 @@ static void clean_json_floats(JsonType& j) {
  *
  * 非法字符包括: \ / : * ? " < > |
  */
+static std::string formatFixedTrimmed(float value) {
+	char buffer[64];
+	const auto result = std::to_chars(buffer, buffer + sizeof(buffer), static_cast<double>(value), std::chars_format::fixed, 6);
+	std::string text(buffer, result.ptr);
+	while (!text.empty() && text.back() == '0') {
+		text.pop_back();
+	}
+	if (!text.empty() && text.back() == '.') {
+		text.push_back('0');
+	}
+	return text;
+}
+
+static std::string formatGeneral(float value) {
+	char buffer[64];
+	const auto result = std::to_chars(buffer, buffer + sizeof(buffer), static_cast<double>(value), std::chars_format::general, 6);
+	return std::string(buffer, result.ptr);
+}
+
+class OrderedObjectBuilder {
+public:
+	using json = nlohmann::ordered_json;
+
+	void set(std::string key, json value) {
+		const auto [it, inserted] = m_index.try_emplace(key, m_items.size());
+		if (inserted) {
+			m_items.emplace_back(std::move(key), std::move(value));
+		}
+		else {
+			m_items[it->second].second = std::move(value);
+		}
+	}
+
+	bool empty() const { return m_items.empty(); }
+
+	json take() {
+		json result = json::object();
+		auto& target = result.get_ref<json::object_t&>();
+		target.reserve(m_items.size());
+		for (auto& [key, value] : m_items) {
+			target.emplace_back(std::move(key), std::move(value));
+		}
+		m_items.clear();
+		m_index.clear();
+		return result;
+	}
+
+private:
+	std::vector<std::pair<std::string, json>> m_items;
+	std::unordered_map<std::string, std::size_t> m_index;
+};
+
+static nlohmann::ordered_json reservedObject(std::size_t capacity) {
+	nlohmann::ordered_json result = nlohmann::ordered_json::object();
+	result.get_ref<nlohmann::ordered_json::object_t&>().reserve(capacity);
+	return result;
+}
+
 static std::string sanitizeWindowsFilename(std::string filename, char replacement = '_') {
 	// 1. Windows 不允许的 9 个非法字符
 	const std::string invalidChars = "\\/:*?\"<>|";
@@ -306,7 +365,7 @@ static std::optional<BonesKeyFrame> parseChannel(BufferReader& reader) {
 				first_data.m[j] = reader.readString();
 			}
 			else {
-				printf("ERROR AT 0x%02zX\n", reader.offset);
+				ParserLog::tracef("ERROR AT 0x%02zX\n", reader.offset);
 				throw std::runtime_error("Unknown keyframe type: " + std::to_string(type));
 			}
 		}
@@ -478,10 +537,13 @@ static float clean_val(float v) {
 }
 
 BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, float original_inflate, int texture_width, int texture_height) {
-	std::set<Vector3D> unique_pts;
+	std::vector<Vector3D> unique_pts;
+	unique_pts.reserve(faces_data.size() * 4);
 
 	std::vector<Vector3D> candidate_axes;
+	candidate_axes.reserve(faces_data.size() * 3);
 	std::vector<FaceInfo> face_infos;
+	face_infos.reserve(faces_data.size());
 
 	for (const auto& f : faces_data) {
 		Vector3D verts[4];
@@ -490,7 +552,7 @@ BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, floa
 			Vector3D p4 = { std::round(verts[i].x * 10000.f) / 10000.f,
 							std::round(verts[i].y * 10000.f) / 10000.f,
 							std::round(verts[i].z * 10000.f) / 10000.f };
-			unique_pts.insert(p4);
+			unique_pts.push_back(p4);
 		}
 
 		Vector3D n_w = f.normal;
@@ -604,11 +666,15 @@ BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, floa
 				score += std::abs(dot(T_v_local, exp_V));
 			}
 
-			// 必须使用洗净后的矩阵去获取欧拉角
+			const bool better = score > best_score + 1e-4f;
+			if (!better && std::abs(score - best_score) > 1e-4f) {
+				continue;
+			}
+
 			Vector3D euler = matrix_to_euler_xyz(rot_mat);
 			float euler_sum = std::abs(euler.x) + std::abs(euler.y) + std::abs(euler.z);
 
-			if (score > best_score + 1e-4f) {
+			if (better) {
 				best_score = score;
 				best_rot_matrix = rot_mat; // 保存洗净的矩阵
 				best_euler = euler;
@@ -809,8 +875,8 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 	{
 		ParsedBone bone;
 		bone.parent = reader.readString();
-		std::cout << "====\nparent: " << bone.parent << std::endl;
-		//printf("read bone: 0x%08zX\n", reader.offset);
+		ParserLog::trace_stream() << "====\nparent: " << bone.parent << std::endl;
+		//ParserLog::tracef("read bone: 0x%08zX\n", reader.offset);
 		uint32_t cubesSize = reader.readVarint();
 
 		for (uint32_t j = 0; j < cubesSize; j++)
@@ -834,16 +900,16 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 			if (false) {
 				for (size_t idx = 0; idx < cube.faces.size(); ++idx) {
 					const Face& face = cube.faces[idx];
-					printf("Face %zu: normal=(%f, %f, %f)\n", idx,
+					ParserLog::tracef("Face %zu: normal=(%f, %f, %f)\n", idx,
 						face.normal.x, face.normal.y, face.normal.z);
 					for (int v = 0; v < 4; ++v) {
-						printf("  vertex[%d]: pos=(%f, %f, %f), uv=(%f, %f)\n", v,
+						ParserLog::tracef("  vertex[%d]: pos=(%f, %f, %f), uv=(%f, %f)\n", v,
 							face.vertices[v].vec.x, face.vertices[v].vec.y, face.vertices[v].vec.z,
 							face.vertices[v].u, face.vertices[v].v);
 					}
 				}
 			}
-			//printf("read bone: 0x%08zX\n", reader.offset);
+			//ParserLog::tracef("read bone: 0x%08zX\n", reader.offset);
 			for (auto& zeroSize : cube.zeroSize) {
 				zeroSize = reader.readVarint() != 0;
 			}
@@ -851,9 +917,9 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		}
 
 		bone.name = reader.readString();
-		std::cout << "boneName: " << bone.name << std::endl;
+		ParserLog::trace_stream() << "boneName: " << bone.name << std::endl;
 
-		printf("bone offset++ : 0x%08zX\n", reader.offset);
+		ParserLog::tracef("bone offset++ : 0x%08zX\n", reader.offset);
 
 		bone.dontRender = reader.readVarint() != 0;
 		bone.hidden = reader.readVarint() != 0;
@@ -865,13 +931,13 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		bone.pivot.x = reader.readFloat();
 		bone.pivot.y = reader.readFloat();
 		bone.pivot.z = reader.readFloat();
-		std::cout << "X:" << bone.pivot.x << " ,Y:" << bone.pivot.y << " ,Z:" << bone.pivot.z << std::endl;
+		ParserLog::trace_stream() << "X:" << bone.pivot.x << " ,Y:" << bone.pivot.y << " ,Z:" << bone.pivot.z << std::endl;
 
 		// rotation: X Y 反转，Z未反转 (原始写入可能单位是弧度)
 		bone.rotation.x = reader.readFloat();
 		bone.rotation.y = reader.readFloat();
 		bone.rotation.z = reader.readFloat();
-		std::cout << "rotationX:" << bone.rotation.x * (180.0 / M_PI)
+		ParserLog::trace_stream() << "rotationX:" << bone.rotation.x * (180.0 / M_PI)
 			<< " ,rotationY:" << bone.rotation.y * (180.0 / M_PI)
 			<< " ,rotationZ:" << bone.rotation.z * (180.0 / M_PI) << std::endl;
 
@@ -934,13 +1000,13 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 	for (float v : model.description.visible_bounds_offset) {
 		offset_arr.push_back(clean_number(v));
 	}
-	description["visible_bounds_offset"] = offset_arr;
+	description["visible_bounds_offset"] = std::move(offset_arr);
 
-	out_geom["description"] = description;
+	out_geom["description"] = std::move(description);
 
 	json bones_arr = json::array();
 	for (const auto& parsedBone : model.bones) {
-		json b_json = json::object();
+		json b_json = reservedObject(5);
 		b_json["name"] = parsedBone.name;
 		b_json["pivot"] = { clean_number(-parsedBone.pivot.x), clean_number(parsedBone.pivot.y), clean_number(parsedBone.pivot.z) };
 
@@ -957,21 +1023,21 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		for (const auto& parsedCube : parsedBone.cubes) {
 			try {
 				BlockbenchCube bbCube = restore_blockbench_cube(parsedCube.faces, 0.0f, static_cast<int>(model.description.texture_width), static_cast<int>(model.description.texture_height));
-				json c_json = json::object();
+				json c_json = reservedObject(5);
 				c_json["origin"] = clean_vector(bbCube.origin);
 				c_json["size"] = clean_vector(bbCube.size);
 				c_json["pivot"] = clean_vector(bbCube.pivot);
 				c_json["rotation"] = clean_vector(bbCube.rotation);
 
-				json uv_json = json::object();
+				json uv_json = reservedObject(bbCube.uv.size());
 				for (const auto& uv_pair : bbCube.uv) {
 					uv_json[uv_pair.first] = {
 						{"uv", { clean_number(uv_pair.second.u), clean_number(uv_pair.second.v) }},
 						{"uv_size", { clean_number(uv_pair.second.u_size), clean_number(uv_pair.second.v_size) }}
 					};
 				}
-				c_json["uv"] = uv_json;
-				cubes_arr.push_back(c_json);
+				c_json["uv"] = std::move(uv_json);
+				cubes_arr.push_back(std::move(c_json));
 			}
 			catch (...) {
 				// TODO:
@@ -979,19 +1045,21 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		}
 
 		if (!cubes_arr.empty()) {
-			b_json["cubes"] = cubes_arr;
+			b_json["cubes"] = std::move(cubes_arr);
 		}
 
-		bones_arr.push_back(b_json);
+		bones_arr.push_back(std::move(b_json));
 	}
-	out_geom["bones"] = bones_arr;
+	out_geom["bones"] = std::move(bones_arr);
 
 	json final_output = json::object();
 
 	// Format Version Inference
 	std::string format_version = "1.12.0";
 	final_output["format_version"] = format_version;
-	final_output["minecraft:geometry"] = json::array({ out_geom });
+	json geometries = json::array();
+	geometries.push_back(std::move(out_geom));
+	final_output["minecraft:geometry"] = std::move(geometries);
 
 	std::string result;
 	if (this->isFormatJson())
@@ -1021,24 +1089,24 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 	root["spec"] = 2; // version?
 
 	uint32_t isNewVerionYSM = reader.readVarint();
-	printf("TEST1 0x%08zX\n", reader.offset);
+	ParserLog::tracef("TEST1 0x%08zX\n", reader.offset);
 	if (!isNewVerionYSM) {
 		return;
 	}
 
 	if (m_format <= 15) {
-		printf("NUM=%llu\n", reader.readVarint());
+		ParserLog::tracef("NUM=%llu\n", reader.readVarint());
 	}
 
 	m_metadata["name"] = reader.readString();
 
-	printf("TEST2 0x%08zX\n", reader.offset);
+	ParserLog::tracef("TEST2 0x%08zX\n", reader.offset);
 	m_metadata["tips"] = reader.readString();
-	printf("TEST3 0x%08zX\n", reader.offset);
+	ParserLog::tracef("TEST3 0x%08zX\n", reader.offset);
 	m_metadata["license"] = json::object();
 	m_metadata["license"]["type"] = reader.readString();
 	m_metadata["license"]["desc"] = reader.readString();
-	printf("TEST4 0x%08zX\n", reader.offset);
+	ParserLog::tracef("TEST4 0x%08zX\n", reader.offset);
 	uint32_t authorsCount = reader.readVarint();
 	if (authorsCount > 0) {
 		json authorsArr = json::array();
@@ -1090,13 +1158,13 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 			std::string extraName = reader.readString();
 			std::string extraValue = reader.readString();
 			extraAnimObj[extraName] = extraValue;
-			printf("pushing %s -> %s\n", extraName.c_str(), extraValue.c_str());
+			ParserLog::tracef("pushing %s -> %s\n", extraName.c_str(), extraValue.c_str());
 		}
 		properties["extra_animation"] = extraAnimObj;
 	}
 
 	if (m_format > 9) {
-		printf("extra_animation_buttons 0x%08zX\n", reader.offset);
+		ParserLog::tracef("extra_animation_buttons 0x%08zX\n", reader.offset);
 
 		// 解析 properties.extra_animation_buttons
 		uint32_t extra_animation_buttons = reader.readVarint();
@@ -1105,7 +1173,7 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 			for (uint32_t j = 0; j < extra_animation_buttons; j++) {
 				json buttonObj = json::object();
 				std::string id = reader.readString();
-				std::cout << "[properties.extra_animation_buttons.id]" << id << std::endl;
+				ParserLog::trace_stream() << "[properties.extra_animation_buttons.id]" << id << std::endl;
 				buttonObj["id"] = id;
 				buttonObj["name"] = reader.readString();
 
@@ -1205,7 +1273,7 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 	// 15 2.3.1
 	// 26 2.5.0
 	if (m_format > 15) {
-		printf("gui_no_lighting 0x%08zX\n", reader.offset);
+		ParserLog::tracef("gui_no_lighting 0x%08zX\n", reader.offset);
 		properties["gui_no_lighting"] = (bool)reader.readVarint();
 
 		if (m_format >= 32) {
@@ -1221,7 +1289,7 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 		if (!gui_background.empty()) {
 			properties["gui_background"] = gui_background;
 		}
-		printf("gui_background end 0x%08zX\n", reader.offset);
+		ParserLog::tracef("gui_background end 0x%08zX\n", reader.offset);
 		// 解析 Avatars
 
 		uint32_t avatars = reader.readVarint();
@@ -1274,7 +1342,7 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 		uint32_t bgCount = reader.readVarint();
 		for (uint32_t i = 0; i < bgCount; i++) {
 			std::string name = reader.readString();
-			printf("Reading background Image: %s\n", name.c_str());
+			ParserLog::tracef("Reading background Image: %s\n", name.c_str());
 
 			std::vector<uint8_t> fileData = reader.readByteSequence();
 
@@ -1291,7 +1359,7 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 
 			m_backgroundFiles.push_back({ relativePath, fileData });
 
-			printf("Finish background at: 0x%08zX\n", reader.offset);
+			ParserLog::tracef("Finish background at: 0x%08zX\n", reader.offset);
 			uint32_t width = reader.readVarint();
 			uint32_t height = reader.readVarint();
 			(void)width;
@@ -1520,7 +1588,7 @@ void YSMParserV3::ParseLegacyYSMInfo(BufferReader& reader)
 
 	m_infoJsonFile.assign(result.begin(), result.end());
 
-	std::cout << "[DEBUG - info.json]\n" << result << std::endl;
+	ParserLog::trace_stream() << "[DEBUG - info.json]\n" << result << std::endl;
 }
 
 std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
@@ -1531,25 +1599,25 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 			return;
 		}
 
-		std::cout << "\n[ANIMATION] " << animName << '\n';
-		std::cout << "  |- length : " << animLen << '\n';
-		std::cout << "  |- loop   : ";
+		ParserLog::trace_stream() << "\n[ANIMATION] " << animName << '\n';
+		ParserLog::trace_stream() << "  |- length : " << animLen << '\n';
+		ParserLog::trace_stream() << "  |- loop   : ";
 		switch (loop) {
 		case LoopMode::ONCE:
-			std::cout << "once";
+			ParserLog::trace_stream() << "once";
 			break;
 		case LoopMode::LOOP:
-			std::cout << "loop";
+			ParserLog::trace_stream() << "loop";
 			break;
 		case LoopMode::HOLD_ON_LAST_FRAME:
-			std::cout << "hold_on_last_frame";
+			ParserLog::trace_stream() << "hold_on_last_frame";
 			break;
 		default:
-			std::cout << "unknown(" << static_cast<int>(loop) << ")";
+			ParserLog::trace_stream() << "unknown(" << static_cast<int>(loop) << ")";
 			break;
 		}
-		std::cout << '\n';
-		std::cout << "  `- bones  : " << boneCount << '\n';
+		ParserLog::trace_stream() << '\n';
+		ParserLog::trace_stream() << "  `- bones  : " << boneCount << '\n';
 		};
 
 	auto log_bone_summary = [&](const std::string& boneName,
@@ -1565,19 +1633,19 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 				};
 
 			auto log_channel = [&](const char* label, const std::optional<BonesKeyFrame>& channel) {
-				std::cout << "     |- " << std::left << std::setw(8) << label
+				ParserLog::trace_stream() << "     |- " << std::left << std::setw(8) << label
 					<< ": " << frame_count(channel) << " keyframe(s)";
 
 				if (channel.has_value() && !channel->bone.empty()) {
 					const auto& first = channel->bone.front();
 					const auto& last = channel->bone.back();
-					std::cout << " [first=" << first.first << ", last=" << last.first
+					ParserLog::trace_stream() << " [first=" << first.first << ", last=" << last.first
 						<< ", lerp=" << lerp_mode_to_string(first.second.lerp_mode) << "]";
 				}
-				std::cout << '\n';
+				ParserLog::trace_stream() << '\n';
 				};
 
-			std::cout << "  |- Bone: " << boneName << '\n';
+			ParserLog::trace_stream() << "  |- Bone: " << boneName << '\n';
 			log_channel("rotation", rotation);
 			log_channel("position", position);
 			log_channel("scale", scale);
@@ -1590,17 +1658,17 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 				return;
 			}
 
-			std::cout << "  |- timeline      : "
+			ParserLog::trace_stream() << "  |- timeline      : "
 				<< (timeline.has_value() ? timeline->times.size() : 0) << " event group(s)\n";
-			std::cout << "  `- sound effects : "
+			ParserLog::trace_stream() << "  `- sound effects : "
 				<< (effects.has_value() ? effects->effects.size() : 0) << " item(s)\n";
-			std::cout << "[ANIMATION DONE] " << animName << "\n";
+			ParserLog::trace_stream() << "[ANIMATION DONE] " << animName << "\n";
 		};
 
 	// 创建根 JSON 对象
 	json root = json::object();
 	root["format_version"] = "1.8.0";
-	json animationsDesc = json::object();
+	OrderedObjectBuilder animationsDesc;
 
 	std::string hash;
 	if (m_format > 15) {
@@ -1610,7 +1678,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 	for (uint32_t anim = 0; anim < animCount; ++anim) {
 		// 读取动画名称 (使用 Varint 长度)
 		std::string animName = reader.readString();
-		json animObj = json::object();
+		json animObj = reservedObject(10);
 
 		// 读取动画长度 "animation_length"
 		float animLen = reader.readFloat() / 20;
@@ -1655,7 +1723,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 		// 读取 Bone 数量 (Varint) "bones"
 		uint32_t boneCount = reader.readVarint();
 		log_animation_header(animName, animLen, loop, boneCount);
-		json bonesObj = json::object();
+		OrderedObjectBuilder bonesObj;
 
 		auto molangToJson = [](const MolangPair& mp) -> json {
 			// 检查三个元素是否类型相同且值一致
@@ -1719,15 +1787,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 					t_str = "0.0";
 				}
 				else {
-					std::ostringstream time_stream;
-					time_stream << std::fixed << std::setprecision(6) << time;
-					t_str = time_stream.str();
-					while (!t_str.empty() && t_str.back() == '0') {
-						t_str.pop_back();
-					}
-					if (!t_str.empty() && t_str.back() == '.') {
-						t_str.push_back('0');
-					}
+					t_str = formatFixedTrimmed(time);
 				}
 
 
@@ -1736,7 +1796,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 					val = molangToJson(kf.post);
 				}
 				else {
-					json kfData = json::object();
+					json kfData = reservedObject(3);
 					if (kf.pre.has_value()) {
 						kfData["post"] = molangToJson(kf.post);
 						kfData["pre"] = molangToJson(kf.pre.value());
@@ -1766,7 +1826,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 
 		for (uint32_t i = 0; i < boneCount; ++i) {
 			const auto boneNameValue = reader.readString();
-			json boneData = json::object();
+			json boneData = reservedObject(3);
 
 			auto rotation = parseChannel(reader);
 			auto position = parseChannel(reader);
@@ -1783,45 +1843,39 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 			if (!scaleJson.is_null()) boneData["scale"] = std::move(scaleJson);
 
 			if (!boneData.empty()) {
-				bonesObj[boneNameValue] = std::move(boneData);
+				bonesObj.set(boneNameValue, std::move(boneData));
 			}
 		}
 
 		if (!bonesObj.empty()) {
-			animObj["bones"] = bonesObj;
+			animObj["bones"] = bonesObj.take();
 		}
 
 		auto tl = parseTimeLine(reader);
 		if (tl.has_value() && !tl->times.empty()) {
-			json tlObj = json::object();
+			OrderedObjectBuilder tlObj;
 			for (const auto& item : tl->times) {
-				std::ostringstream time_ss;
-				time_ss << item.first;
 				json eventArr = json::array();
 				for (const auto& str : item.second) {
 					eventArr.push_back(str);
 				}
-				tlObj[time_ss.str()] = eventArr;
+				tlObj.set(formatGeneral(item.first), std::move(eventArr));
 			}
-			animObj["timeline"] = tlObj;
+			animObj["timeline"] = tlObj.take();
 		}
 
 		if (m_format > 9) {
 			auto sound_effects = parseEffect(reader);
 
 			if (sound_effects.has_value() && !sound_effects->effects.empty()) {
-				json efObj = json::object();
+				OrderedObjectBuilder efObj;
 				for (const auto& item : sound_effects->effects) {
-					std::ostringstream time_ss;
-					if (std::abs(item.first) < 1e-6f) time_ss << "0.0";
-					else time_ss << item.first;
-
 					json effItem = json::object();
 					effItem["effect"] = item.second;
 
-					efObj[time_ss.str()] = effItem;
+					efObj.set(std::abs(item.first) < 1e-6f ? std::string("0.0") : formatGeneral(item.first), std::move(effItem));
 				}
-				animObj["sound_effects"] = efObj;
+				animObj["sound_effects"] = efObj.take();
 			}
 			log_animation_footer(animName, tl, sound_effects);
 		}
@@ -1829,13 +1883,13 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 			log_animation_footer(animName, tl, std::nullopt);
 		}
 
-		animationsDesc[animName] = animObj;
+		animationsDesc.set(std::move(animName), std::move(animObj));
 
 	}
 
 
 	if (!animationsDesc.empty()) {
-		root["animations"] = animationsDesc;
+		root["animations"] = animationsDesc.take();
 	}
 
 	std::string result;
@@ -1926,14 +1980,14 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 			return;
 		}
 
-		std::cout << "\n[CONTROLLER] "
+		ParserLog::trace_stream() << "\n[CONTROLLER] "
 			<< (animName.empty() ? "<unnamed>" : animName);
 		if (!controllerName.empty()) {
-			std::cout << "  <" << controllerName << '>';
+			ParserLog::trace_stream() << "  <" << controllerName << '>';
 		}
-		std::cout << '\n';
-		std::cout << "  |- states        : " << statesCount << '\n';
-		std::cout << "  `- initial state : " << (initialState.empty() ? "<none>" : initialState) << '\n';
+		ParserLog::trace_stream() << '\n';
+		ParserLog::trace_stream() << "  |- states        : " << statesCount << '\n';
+		ParserLog::trace_stream() << "  `- initial state : " << (initialState.empty() ? "<none>" : initialState) << '\n';
 		};
 
 	auto log_state_block = [&](const std::string& stateName,
@@ -1948,27 +2002,27 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 				return;
 			}
 
-			std::cout << "  |- State: " << stateName << '\n';
+			ParserLog::trace_stream() << "  |- State: " << stateName << '\n';
 			if (animations != nullptr && !animations->empty()) {
-				std::cout << Images::indent_multiline("     animations:\n" + animations->dump(2, ' ', false) + '\n', "     ");
+				ParserLog::trace_stream() << Images::indent_multiline("     animations:\n" + animations->dump(2, ' ', false) + '\n', "     ");
 			}
 			if (transitions != nullptr && !transitions->empty()) {
-				std::cout << Images::indent_multiline("     transitions:\n" + transitions->dump(2, ' ', false) + '\n', "     ");
+				ParserLog::trace_stream() << Images::indent_multiline("     transitions:\n" + transitions->dump(2, ' ', false) + '\n', "     ");
 			}
 			if (onEntry != nullptr && !onEntry->empty()) {
-				std::cout << Images::indent_multiline("     on_entry:\n" + onEntry->dump(2, ' ', false) + '\n', "     ");
+				ParserLog::trace_stream() << Images::indent_multiline("     on_entry:\n" + onEntry->dump(2, ' ', false) + '\n', "     ");
 			}
 			if (onExit != nullptr && !onExit->empty()) {
-				std::cout << Images::indent_multiline("     on_exit:\n" + onExit->dump(2, ' ', false) + '\n', "     ");
+				ParserLog::trace_stream() << Images::indent_multiline("     on_exit:\n" + onExit->dump(2, ' ', false) + '\n', "     ");
 			}
 			if (blendValue.has_value()) {
-				std::cout << "     blend_transition: " << blendValue.value() << '\n';
+				ParserLog::trace_stream() << "     blend_transition: " << blendValue.value() << '\n';
 			}
 			if (blendTransitions != nullptr && !blendTransitions->empty()) {
-				std::cout << Images::indent_multiline("     blend_transitions:\n" + blendTransitions->dump(2, ' ', false) + '\n', "     ");
+				ParserLog::trace_stream() << Images::indent_multiline("     blend_transitions:\n" + blendTransitions->dump(2, ' ', false) + '\n', "     ");
 			}
 			if (shortestPath) {
-				std::cout << "     blend_via_shortest_path: true\n";
+				ParserLog::trace_stream() << "     blend_via_shortest_path: true\n";
 			}
 		};
 
@@ -1980,13 +2034,13 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 
 
 
-	json controllers = json::object();
+	OrderedObjectBuilder controllers;
 
 	// 读取控制器数量
 	uint32_t animCount = reader.readVarint();
 	for (uint32_t anim = 0; anim < animCount; ++anim) {
 		std::string animName = reader.readString();
-		json controllerData = json::object();
+		json controllerData = reservedObject(2);
 
 		// 读取 initial_state (可能为空)
 		std::string initialState = reader.readString();
@@ -1994,15 +2048,15 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 			controllerData["initial_state"] = initialState;
 		}
 
-		json statesData = json::object();
+		OrderedObjectBuilder statesData;
 		uint32_t statesCount = reader.readVarint();
 		// log_controller_header(controllerName, animName, statesCount, initialState);
-		//printf("statesCount=%i, 0x%08zX\n", statesCount, reader.offset);
+		//ParserLog::tracef("statesCount=%i, 0x%08zX\n", statesCount, reader.offset);
 
 		for (uint32_t i = 0; i < statesCount; i++) {
 			std::string stateName = reader.readString(); // 例如 "default", "挥剑1"
-			//printf("stateName=%s, 0x%08zX\n", stateName.c_str(), reader.offset);
-			json stateObj = json::object();
+			//ParserLog::tracef("stateName=%s, 0x%08zX\n", stateName.c_str(), reader.offset);
+			json stateObj = reservedObject(10);
 			json debugAnimations = json::array();
 			json debugTransitions = json::array();
 			json debugOnEntry = json::array();
@@ -2013,24 +2067,26 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 
 			// 1. 解析 Animations
 			uint32_t animationsSize = reader.readVarint();
-			//printf("animationsSize=%i, 0x%08zX\n", animationsSize, reader.offset);
+			//ParserLog::tracef("animationsSize=%i, 0x%08zX\n", animationsSize, reader.offset);
 			if (animationsSize > 0) {
 				json animArray = json::array();
 				for (uint32_t j = 0; j < animationsSize; j++) {
 					std::string ak = reader.readString();
 					std::string av = reader.readString();
-					//printf("ak=%s, av=%s, 0x%08zX\n", ak.c_str(), av.c_str(), reader.offset);
+					//ParserLog::tracef("ak=%s, av=%s, 0x%08zX\n", ak.c_str(), av.c_str(), reader.offset);
 					if (av.empty()) {
 						animArray.push_back(ak);
 					}
 					else {
 						json animItem = json::object();
 						animItem[ak] = av;
-						animArray.push_back(animItem);
+						animArray.push_back(std::move(animItem));
 					}
 				}
-				debugAnimations = animArray;
-				stateObj["animations"] = animArray;
+				if (isVerbose()) {
+					debugAnimations = animArray;
+				}
+				stateObj["animations"] = std::move(animArray);
 			}
 
 			//  Transitions
@@ -2043,13 +2099,15 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 
 					json transItem = json::object();
 					transItem[tk] = tv;
-					transArray.push_back(transItem);
+					transArray.push_back(std::move(transItem));
 				}
-				debugTransitions = transArray;
-				stateObj["transitions"] = transArray;
+				if (isVerbose()) {
+					debugTransitions = transArray;
+				}
+				stateObj["transitions"] = std::move(transArray);
 			}
 
-			printf("unk flag1 at: 0x%08zX\n", reader.offset);
+			ParserLog::tracef("unk flag1 at: 0x%08zX\n", reader.offset);
 			// on_entry
 			uint32_t onEntryCount = reader.readVarint();
 			if (onEntryCount > 0) {
@@ -2057,8 +2115,10 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 				for (uint32_t j = 0; j < onEntryCount; j++) {
 					entryArray.push_back(reader.readString());
 				}
-				debugOnEntry = entryArray;
-				stateObj["on_entry"] = entryArray;
+				if (isVerbose()) {
+					debugOnEntry = entryArray;
+				}
+				stateObj["on_entry"] = std::move(entryArray);
 			}
 
 			//  on_exit
@@ -2068,8 +2128,10 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 				for (uint32_t j = 0; j < onExitCount; j++) {
 					exitArray.push_back(reader.readString());
 				}
-				stateObj["on_exit"] = exitArray;
-				debugOnExit = exitArray;
+				if (isVerbose()) {
+					debugOnExit = exitArray;
+				}
+				stateObj["on_exit"] = std::move(exitArray);
 			}
 
 			// blend_transitions
@@ -2088,8 +2150,10 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 						// 因为 JSON 对象键只能是字符串，所以将 float 转换为 string
 						blendObj[std::to_string(bk)] = bv;
 					}
-					debugBlendTransitions = blendObj;
-					stateObj["blend_transitions"] = blendObj;
+					if (isVerbose()) {
+						debugBlendTransitions = blendObj;
+					}
+					stateObj["blend_transitions"] = std::move(blendObj);
 				}
 			}
 
@@ -2109,16 +2173,16 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 						std::string effectName = reader.readString();
 						json effectItem = json::object();
 						effectItem["effect"] = effectName;
-						soundEffectsArray.push_back(effectItem);
+						soundEffectsArray.push_back(std::move(effectItem));
 					}
-					stateObj["sound_effects"] = soundEffectsArray;
+					stateObj["sound_effects"] = std::move(soundEffectsArray);
 				}
 			}
 
 
 
 
-			printf("end at: 0x%08zX\n", reader.offset);
+			ParserLog::tracef("end at: 0x%08zX\n", reader.offset);
 			log_state_block(stateName,
 				debugAnimations.empty() ? nullptr : &debugAnimations,
 				debugTransitions.empty() ? nullptr : &debugTransitions,
@@ -2129,15 +2193,15 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 				debugShortestPath);
 
 			// 将当前 state 添加到 states 列表
-			statesData[stateName] = stateObj;
+			statesData.set(stateName, std::move(stateObj));
 		}
 
 		// 挂载 states 并存入 controller 列表
-		controllerData["states"] = statesData;
-		controllers[animName] = controllerData;
+		controllerData["states"] = statesData.take();
+		controllers.set(std::move(animName), std::move(controllerData));
 	}
 
-	root["animation_controllers"] = controllers;
+	root["animation_controllers"] = controllers.take();
 
 	std::string result;
 	if (this->isFormatJson())
@@ -2160,12 +2224,12 @@ void YSMParserV3::ParseTextureFiles(BufferReader& reader)
 	{
 		std::string name = reader.readString();
 		std::string hash = reader.readString();
-		printf("Reading Image: %s, %s\n", name.c_str(), hash.c_str());
+		ParserLog::tracef("Reading Image: %s, %s\n", name.c_str(), hash.c_str());
 		std::vector<uint8_t> fileData = reader.readByteSequence();
 		uint32_t width, height;
 		width = reader.readVarint();
 		height = reader.readVarint();
-		printf("Finish Texture at: 0x%08zX\n", reader.offset);
+		ParserLog::tracef("Finish Texture at: 0x%08zX\n", reader.offset);
 
 		uint32_t image_format = reader.readVarint();
 		uint32_t frame_count = reader.readVarint();
@@ -2226,7 +2290,7 @@ void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
 		m_modelFiles.push_back({ modelName, model });
 
 
-		printf("Parse Models finish. 0x%08zX\n", reader.offset);
+		ParserLog::tracef("Parse Models finish. 0x%08zX\n", reader.offset);
 	}
 
 
@@ -2241,12 +2305,12 @@ void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
 	}
 
 
-	printf("Parse Animations finish. 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Parse Animations finish. 0x%08zX\n", reader.offset);
 
 	uint32_t customTextureCount = reader.readVarint();
 	for (uint32_t i = 0; i < customTextureCount; ++i) {
 		std::string textureName = reader.readString();
-		printf("texture %s at 0x%08zX\n", textureName.c_str(), reader.offset);
+		ParserLog::tracef("texture %s at 0x%08zX\n", textureName.c_str(), reader.offset);
 		if (textureName == "/ARROW\\") {
 			textureName = "arrow";
 		}
@@ -2265,7 +2329,7 @@ void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
 		m_textureFiles.push_back({ textureName, pngBytes });
 	}
 
-	printf("Parse Textures finish. 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Parse Textures finish. 0x%08zX\n", reader.offset);
 
 
 	uint32_t modelTableSize = reader.readVarint();
@@ -2312,7 +2376,7 @@ void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
 	}
 
 
-	printf("FINISH ALL 0x%08zX\n", reader.offset);
+	ParserLog::tracef("FINISH ALL 0x%08zX\n", reader.offset);
 
 }
 
@@ -2349,7 +2413,7 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 	}
 
 	if (m_format > 9) {
-		printf("start Controllers 0x%08zX\n", reader.offset);
+		ParserLog::tracef("start Controllers 0x%08zX\n", reader.offset);
 
 		uint32_t animControllerCount = reader.readVarint();
 		for (uint32_t i = 0; i < animControllerCount; i++)
@@ -2379,7 +2443,7 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 		}
 	}
 
-	printf("Reading Textures. 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Reading Textures. 0x%08zX\n", reader.offset);
 	uint32_t customTextureCount = reader.readVarint();
 	for (uint32_t i = 0; i < customTextureCount; ++i) {
 		std::string textureName = reader.readString();
@@ -2394,7 +2458,7 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 			throw ParserUnknownField();
 		}
 		m_textureFiles.push_back({ textureName, pngBytes });
-		printf("sub texture 0x%08zX\n", reader.offset);
+		ParserLog::tracef("sub texture 0x%08zX\n", reader.offset);
 
 		uint32_t subTextureSize = reader.readVarint();
 		for (uint32_t i = 0; i < subTextureSize; i++) {
@@ -2412,12 +2476,12 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 		}
 	}
 
-	printf("Finish Textures. 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Finish Textures. 0x%08zX\n", reader.offset);
 
 	if (m_format > 9) {
 		ParseSoundFiles(reader);
 
-		printf("Finish Sounds 0x%08zX\n", reader.offset);
+		ParserLog::tracef("Finish Sounds 0x%08zX\n", reader.offset);
 
 		uint32_t soundTableCount = reader.readVarint();
 		for (uint32_t i = 0; i < soundTableCount; ++i) {
@@ -2488,9 +2552,9 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 			// m_textureFiles[i].first = textureHash;
 		}
 
-		printf("Ready for read 0x%08zX\n", reader.offset);
+		ParserLog::tracef("Ready for read 0x%08zX\n", reader.offset);
 		uint32_t subTextureSize = reader.readVarint();
-		printf("Finish [%d] 0x%08zX\n", subTextureSize, reader.offset);
+		ParserLog::tracef("Finish [%d] 0x%08zX\n", subTextureSize, reader.offset);
 
 		for (uint32_t i = 0; i < subTextureSize; i++) {
 			uint32_t specular_type = reader.readVarint(); // 1为NORMAL，2为高光
@@ -2504,7 +2568,7 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 	}
 
 
-	printf("Finish All Tabel 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Finish All Tabel 0x%08zX\n", reader.offset);
 
 	ParseYSMJson(reader);
 }
@@ -2512,26 +2576,26 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 void YSMParserV3::deserializeModern(BufferReader& reader) {
 	// Sound
 	ParseSoundFiles(reader);
-	printf("Parse Sound finish. 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Parse Sound finish. 0x%08zX\n", reader.offset);
 
 	// Function
 	ParseFunctionFiles(reader);
-	printf("Parse Function finish. 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Parse Function finish. 0x%08zX\n", reader.offset);
 
 	// language
 	ParseLanguageFiles(reader);
-	printf("Parse Language finish. 0x%08zX\n", reader.offset);
+	ParserLog::tracef("Parse Language finish. 0x%08zX\n", reader.offset);
 
 	auto parseSubEntity = [&](BufferReader& reader, const std::string& categoryName, uint32_t index) {
-		printf("--- Parsing %s [%u] at 0x%08zX ---\n", categoryName.c_str(), index, reader.offset);
+		ParserLog::tracef("--- Parsing %s [%u] at 0x%08zX ---\n", categoryName.c_str(), index, reader.offset);
 
-		printf("Ready for read string 0x%08zX\n", reader.offset);
+		ParserLog::tracef("Ready for read string 0x%08zX\n", reader.offset);
 		std::string subModuleName;
 		if (m_format <= 26) {
 			subModuleName = reader.readString();
-			printf("  -> SubModule Name (Header): %s\n", subModuleName.c_str());
+			ParserLog::tracef("  -> SubModule Name (Header): %s\n", subModuleName.c_str());
 		}
-		printf("Ready for join 0x%08zX\n", reader.offset);
+		ParserLog::tracef("Ready for join 0x%08zX\n", reader.offset);
 		// 1. 解析动画
 		std::vector<uint8_t> anim;
 		bool hasSubAnim = reader.readVarint();
@@ -2594,7 +2658,7 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 			for (uint32_t j = 0; j < subModels; j++)
 			{
 				subModuleName = reader.readString();
-				printf("  -> SubModule Name (Footer): %s\n", subModuleName.c_str());
+				ParserLog::tracef("  -> SubModule Name (Footer): %s\n", subModuleName.c_str());
 				if (subModuleName.find("minecraft:") != std::string::npos) subModuleName = subModuleName.substr(subModuleName.find(":") + 1);
 				m_subEntityCategories[subModuleName] = categoryName;
 				m_modelFiles.push_back({ subModuleName, model });
@@ -2637,7 +2701,7 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 	if (m_format < 26) {
 		// <=26 版本只存在一种 SubEntity
 		uint32_t subEntitySize = reader.readVarint();
-		printf("\nTotal SubEntities: %u\n", subEntitySize);
+		ParserLog::tracef("\nTotal SubEntities: %u\n", subEntitySize);
 		for (uint32_t i = 0; i < subEntitySize; i++) {
 			parseSubEntity(reader, "SubEntity", i);
 		}
@@ -2647,7 +2711,7 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 		{
 			// 读取载具 (Vehicles)
 			uint32_t vehiclesSize = reader.readVarint();
-			printf("\nTotal Vehicles: %u\n", vehiclesSize);
+			ParserLog::tracef("\nTotal Vehicles: %u\n", vehiclesSize);
 			for (uint32_t i = 0; i < vehiclesSize; i++) {
 				parseSubEntity(reader, "vehicle", i);
 			}
@@ -2656,7 +2720,7 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 		{
 			// 读取投掷物/弹射物 (Projectiles)
 			uint32_t projectileSize = reader.readVarint();
-			printf("\nTotal Projectiles: %u\n", projectileSize);
+			ParserLog::tracef("\nTotal Projectiles: %u\n", projectileSize);
 			for (uint32_t i = 0; i < projectileSize; i++) {
 				parseSubEntity(reader, "projectiles", i);
 			}
@@ -2709,7 +2773,7 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 		else throw ParserUnknownField();
 		m_modelFiles.push_back({ modelName, model });
 	}
-	printf("finish models: 0x%08zX\n", reader.offset);
+	ParserLog::tracef("finish models: 0x%08zX\n", reader.offset);
 
 	ParseYSMJson(reader);
 }
@@ -2763,7 +2827,7 @@ void YSMParserV3::parse()
 		m_format = extractFormatFromHeader(header);
 	}
 	catch (const std::exception& e) {
-		std::cout << "Parse Failed: " << e.what() << std::endl;
+		ParserLog::trace_stream() << "Parse Failed: " << e.what() << std::endl;
 		throw ParserInvalidFileFormatException();
 	}
 
@@ -2814,7 +2878,7 @@ void YSMParserV3::parse()
 
 
 	// Start Parse Files
-	std::cout << "Start Parse Files (format = " << m_format << ")\n";
+	ParserLog::trace_stream() << "Start Parse Files (format = " << m_format << ")\n";
 	ParserLog::info("format " + std::to_string(m_format));
 	size_t offset = 0;
 
@@ -2835,7 +2899,7 @@ static void saveFile(const std::filesystem::path& filePath, const std::vector<ui
 		outFile.write(reinterpret_cast<const char*>(data.data()), data.size());
 		outFile.close();
 
-		std::cout << "[EXPORT] " << PathUtils::path_to_utf8(filePath)
+		ParserLog::trace_stream() << "[EXPORT] " << PathUtils::path_to_utf8(filePath)
 			<< "  (" << data.size() << " bytes)" << std::endl;
 	}
 	else {

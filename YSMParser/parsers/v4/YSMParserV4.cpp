@@ -1243,6 +1243,6 @@ void YSMParserV4::saveToDirectory(std::string output_directory) {
 			throw ParserPathNotSupported();
 		}
 		output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-		std::cout << "[EXPORT] " << PathUtils::path_to_utf8(path) << "  (" << data.size() << " bytes)" << std::endl;
+		ParserLog::trace_stream() << "[EXPORT] " << PathUtils::path_to_utf8(path) << "  (" << data.size() << " bytes)" << std::endl;
 	}
 }

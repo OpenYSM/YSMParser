@@ -4,11 +4,77 @@
 #include <vector>
 #include <filesystem>
 #include <cstdio>
+#include <functional>
+#include <iostream>
+#include <ostream>
+#include <streambuf>
+#include <string_view>
 #include <utility>
 
 namespace ParserLog {
 	inline thread_local std::vector<std::string>* sink = nullptr;
 	inline thread_local std::vector<std::string>* notes = nullptr;
+	inline thread_local bool tracing = false;
+	inline thread_local std::function<void(std::string_view)>* trace_sink = nullptr;
+
+	class TraceBuffer : public std::streambuf {
+	protected:
+		int_type overflow(int_type ch) override {
+			if (!traits_type::eq_int_type(ch, traits_type::eof()) && trace_sink != nullptr) {
+				const char value = traits_type::to_char_type(ch);
+				(*trace_sink)(std::string_view(&value, 1));
+			}
+			return traits_type::not_eof(ch);
+		}
+
+		std::streamsize xsputn(const char* text, std::streamsize count) override {
+			if (trace_sink != nullptr && count > 0) {
+				(*trace_sink)(std::string_view(text, static_cast<std::size_t>(count)));
+			}
+			return count;
+		}
+	};
+
+	template <typename... Args>
+	void tracef(const char* format, Args... args) {
+		if (!tracing) {
+			return;
+		}
+		if constexpr (sizeof...(Args) == 0) {
+			if (trace_sink != nullptr) {
+				(*trace_sink)(format);
+			}
+			else {
+				std::fputs(format, stdout);
+			}
+		}
+		else {
+			if (trace_sink != nullptr) {
+				const int length = std::snprintf(nullptr, 0, format, args...);
+				if (length > 0) {
+					std::string text(static_cast<std::size_t>(length), '\0');
+					std::snprintf(text.data(), text.size() + 1, format, args...);
+					(*trace_sink)(text);
+				}
+			}
+			else {
+				std::printf(format, args...);
+			}
+		}
+	}
+
+	inline std::ostream& trace_stream() {
+		if (!tracing) {
+			thread_local std::ostream discard(nullptr);
+			return discard;
+		}
+		if (trace_sink != nullptr) {
+			thread_local TraceBuffer buffer;
+			thread_local std::ostream relay(&buffer);
+			return relay;
+		}
+		return std::cout;
+	}
 
 	inline void warn(std::string message) {
 		if (sink != nullptr) {
@@ -51,7 +117,7 @@ public:
 	virtual void parse() = 0;
 	virtual std::vector<uint8_t> getDecryptedData() = 0;
 	virtual void saveToDirectory(std::string output_directory) = 0;
-	void setVerbose(bool verbose) { m_verbose = verbose; }
+	void setVerbose(bool verbose) { m_verbose = verbose; ParserLog::tracing = verbose; }
 	void setDebug(bool debug) { m_debug = debug; }
 	void setFormatJson(bool formatJson) { m_formatJson = formatJson; }
 	virtual ~YSMParser() = default;
