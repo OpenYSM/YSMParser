@@ -60,6 +60,7 @@ add_subdirectory("external/libwebp")
 
 set(ZLIB_BUILD_STATIC ON CACHE BOOL "Build zlib static library" FORCE)
 set(ZLIB_BUILD_SHARED OFF CACHE BOOL "Disable zlib shared library build" FORCE)
+set(ZLIB_BUILD_TESTING OFF CACHE BOOL "Disable zlib tests" FORCE)
 
 # zlib writes ZLIB_CONF_WRITTEN to cache after creating zconf.h.cmakein.
 # If the build tree is partially cleaned, the cache variable stays TRUE but

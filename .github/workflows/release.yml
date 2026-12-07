@@ -84,7 +84,7 @@ jobs:
             archive_name: YSMParser-${{ needs.detect-version.outputs.version }}-linux-x64
             binary_relpath: out/install/linux-release/YSMParser
             jni_relpath: out/install/linux-release/libYSMParserJNI.so
-          - os: macos-14
+          - os: macos-15
             preset: macos-release
             arch: arm64
             artifact_name: YSMParser-macos-arm64
