@@ -469,7 +469,6 @@ std::string YSMParserV4::writeImage(const std::vector<uint8_t>& data, std::strin
 		return addFile(basePath + ".jpg", data);
 	}
 	if (format == "AVIF") {
-		m_warnings.insert("AVIF images are exported as-is (" + basePath + ".avif)");
 		return addFile(basePath + ".avif", data);
 	}
 	if (format == "WEBP") {
