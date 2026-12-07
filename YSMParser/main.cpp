@@ -122,16 +122,22 @@ std::vector<FileTask> collect_file_tasks(const fs::path& input_root, const fs::p
             continue;
         }
 
-        if (to_lower_ascii(entry.path().extension().string()) != ".ysm") {
+        const std::string extension = to_lower_ascii(entry.path().extension().string());
+        if (extension != ".ysm" && extension != ".mxc") {
             continue;
         }
 
         std::error_code size_ec;
         const uintmax_t size_bytes = entry.file_size(size_ec);
 
+        fs::path output_name = entry.path().stem();
+        if (extension == ".mxc" && to_lower_ascii(output_name.extension().string()) == ".ysm") {
+            output_name = output_name.stem();
+        }
+
         tasks.push_back(FileTask{
             entry.path(),
-            output_root / entry.path().stem(),
+            output_root / output_name,
             make_relative_utf8(entry.path(), input_root),
             size_bytes,
             !size_ec
@@ -521,7 +527,7 @@ int main(int argc, char** argv) {
 
         const std::vector<FileTask> tasks = collect_file_tasks(input_root, output_root);
         if (tasks.empty()) {
-            std::cout << "[ YSMParser ] No .ysm files found in " << PathUtils::path_to_utf8(input_root) << '\n';
+            std::cout << "[ YSMParser ] No .ysm/.mxc files found in " << PathUtils::path_to_utf8(input_root) << '\n';
             return 0;
         }
 
@@ -545,7 +551,7 @@ int main(int argc, char** argv) {
 
         ProgressRenderer progress(summary.total, theme);
         if (!verbose) {
-            progress.log_line("[ YSMParser ] Found " + std::to_string(summary.total) + " .ysm file(s).");
+            progress.log_line("[ YSMParser ] Found " + std::to_string(summary.total) + " .ysm/.mxc file(s).");
             progress.start();
         }
 

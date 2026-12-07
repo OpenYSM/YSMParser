@@ -6,6 +6,7 @@
 #include <utility>
 #include "YSMParserV2.hpp"
 #include "YSMParserV1.hpp"
+#include "v4/YSMParserV4.hpp"
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -26,6 +27,11 @@ std::unique_ptr<YSMParser> YSMParserFactory::Create(const std::string& path)
 	file.read(buffer.get(), size);
 	if (size < 8) {
 		throw ParserInvalidFileFormatException();
+	}
+
+	if (YSMParserV4::isContainer(buffer.get(), size))
+	{
+		return std::make_unique<YSMParserV4>(std::move(buffer), size);
 	}
 
 	// Detect File Version
@@ -55,6 +61,11 @@ std::unique_ptr<YSMParser> YSMParserFactory::Create(const char* data, size_t siz
 
 	auto buffer = std::make_unique<char[]>(size);
 	std::memcpy(buffer.get(), data, size);
+
+	if (YSMParserV4::isContainer(buffer.get(), size))
+	{
+		return std::make_unique<YSMParserV4>(std::move(buffer), size);
+	}
 
 	uint64_t utf8Header = readLE24(buffer.get(), 0);
 	uint32_t magic3 = readLE<uint32_t>(buffer.get(), 3);

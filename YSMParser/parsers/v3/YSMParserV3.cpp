@@ -33,6 +33,7 @@
 #include <mutex>
 #include "../../platform/PlatformCompat.hpp"
 #include "../BufferReader.hpp"
+#include "../CubeRestore.hpp"
 #include "../../algorithms/CryptoAlgorithms.hpp"
 
 #ifndef M_PI
@@ -387,15 +388,6 @@ static std::optional<TimeLine> parseTimeLine(BufferReader& reader) {
 	return timeline;
 }
 
-typedef struct {
-	Vector3D vec;
-	float u, v;
-} Vertex;
-
-typedef struct {
-	Vector3D normal; // 法线 normal
-	Vertex vertices[4];
-} Face;
 
 // --- 数学辅助函数 ---
 static float dot(const Vector3D& a, const Vector3D& b) {
@@ -461,20 +453,6 @@ static Vector3D matrix_to_euler_xyz(const Matrix3x3& m) {
 	return { x_rad * rad_to_deg, y_rad * rad_to_deg, z_rad * rad_to_deg };
 }
 
-struct UVBox {
-	float u, v;
-	float u_size, v_size;
-};
-
-struct BlockbenchCube {
-	Vector3D origin;
-	Vector3D size;
-	float inflate;
-	Vector3D pivot;
-	Vector3D rotation;
-	std::map<std::string, UVBox> uv;
-};
-
 static void get_expected_uv_dirs(Vector3D local_normal, Vector3D& exp_U, Vector3D& exp_V) {
 	Vector3D n = round_vec(local_normal);
 	exp_U = { 0, 0, 0 }; exp_V = { 0, 0, 0 };
@@ -497,7 +475,7 @@ static float clean_val(float v) {
 	return std::round(v * 10000.0f) / 10000.0f;
 }
 
-static BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, float original_inflate = 0.0f, int texture_width = 512, int texture_height = 512) {
+BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, float original_inflate, int texture_width, int texture_height) {
 	std::set<Vector3D> unique_pts;
 
 	std::vector<Vector3D> candidate_axes;
@@ -515,6 +493,7 @@ static BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_dat
 
 		Vector3D n_w = f.normal;
 		Vector3D T_u = { 0,0,0 }, T_v = { 0,0,0 };
+		float len_u = 0.0f, len_v = 0.0f;
 
 		for (int i = 0; i < 4; i++) {
 			int j = (i + 1) % 4; // 获取下一个相邻顶点
@@ -528,17 +507,20 @@ static BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_dat
 
 			if (std::abs(du) > 1e-5f && std::abs(dv) < 1e-5f) {
 				T_u = (dx / len_dx) * (du > 0 ? 1.0f : -1.0f);
+				len_u = len_dx;
 			}
 			if (std::abs(dv) > 1e-5f && std::abs(du) < 1e-5f) {
 				T_v = (dx / len_dx) * (dv > 0 ? 1.0f : -1.0f);
+				len_v = len_dx;
 			}
 		}
 
 		face_infos.push_back({ n_w, T_u, T_v, &f });
 
+		constexpr float reliable_extent = 1e-3f;
 		candidate_axes.push_back(n_w);
-		if (length(T_u) > 0.5f) candidate_axes.push_back(T_u);
-		if (length(T_v) > 0.5f) candidate_axes.push_back(T_v);
+		if (length(T_u) > 0.5f && len_u >= reliable_extent) candidate_axes.push_back(T_u);
+		if (length(T_v) > 0.5f && len_v >= reliable_extent) candidate_axes.push_back(T_v);
 	}
 
 	std::vector<Vector3D> raw_axes;
@@ -550,6 +532,19 @@ static BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_dat
 		}
 		if (!axis_exists) raw_axes.push_back(vec_norm);
 		if (raw_axes.size() == 3) break;
+	}
+
+	for (auto& axis : raw_axes) {
+		float best_alignment = 0.95f;
+		Vector3D refined = axis;
+		for (const auto& info : face_infos) {
+			const float alignment = dot(normalize(info.n_w), axis);
+			if (std::abs(alignment) > best_alignment && std::abs(alignment) < 1.0f - 1e-6f) {
+				best_alignment = std::abs(alignment);
+				refined = normalize(info.n_w) * (alignment > 0.0f ? 1.0f : -1.0f);
+			}
+		}
+		axis = refined;
 	}
 
 	if (raw_axes.size() == 1) {

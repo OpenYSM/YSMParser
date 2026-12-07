@@ -102,11 +102,6 @@ cmake --build --preset wasm-web-release
 
 WASM构建需要EMSDK环境变量指向Emscripten安装目录。
 
-### 贡献
-
-开发时，如果您使用Vibe Coding，请让LLM遵守 AGENTS.md 中的开发约定，特别是关于代码结构和提交规范的部分。
-
-
 ### FAQ
 
 **Q：为什么还原出的模型参数（如长宽高、旋转角、中心点）与我的未加密原文件不同？**
@@ -229,10 +224,6 @@ cmake --build --preset wasm-web-release
 ```
 
 The WASM build requires the `EMSDK` environment variable to point to the Emscripten installation directory.
-
-### Contributions
-
-During development, if you are using Vibe Coding, please ensure that your LLM adheres to the development conventions outlined in AGENTS.md, particularly the sections regarding code structure and commit guidelines.
 
 ### FAQ
 

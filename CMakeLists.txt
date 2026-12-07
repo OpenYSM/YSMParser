@@ -56,6 +56,7 @@ add_subdirectory("external/xchacha20")
 add_subdirectory("external/AES")
 add_subdirectory("external/md5")
 add_subdirectory("external/cpp-base64")
+add_subdirectory("external/libwebp")
 
 set(ZLIB_BUILD_STATIC ON CACHE BOOL "Build zlib static library" FORCE)
 set(ZLIB_BUILD_SHARED OFF CACHE BOOL "Disable zlib shared library build" FORCE)
