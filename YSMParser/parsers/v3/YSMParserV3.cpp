@@ -89,10 +89,10 @@ namespace Images {
 	}
 
 	// 统一的图像元数据异常校验与输出函数
-	inline static void validateImageMetadata(const std::string& name, size_t offset, uint32_t imageFormat, uint32_t unkFlag) {
-		if (!isKnownImageFormat(imageFormat) || unkFlag != 1) {
-			fprintf(stderr, "[Warning] Unexpected image metadata for '%s' at 0x%08zX: format=%u, unk_flag=%u\n",
-				name.c_str(), offset, imageFormat, unkFlag);
+	inline static void validateImageMetadata(const std::string& name, size_t offset, uint32_t imageFormat, uint32_t frameCount) {
+		if (!isKnownImageFormat(imageFormat) || frameCount == 0) {
+			fprintf(stderr, "[Warning] Unexpected image metadata for '%s' at 0x%08zX: format=%u, frame_count=%u\n",
+				name.c_str(), offset, imageFormat, frameCount);
 		}
 	}
 
@@ -743,12 +743,18 @@ BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, floa
 
 struct ParsedCube {
 	std::vector<Face> faces;
+	bool zeroSize[3]{};
 };
 
 struct ParsedBone {
 	std::string parent;
 	std::vector<ParsedCube> cubes;
 	std::string name;
+	bool dontRender = false;
+	bool hidden = false;
+	bool cubesHidden = false;
+	bool hideChildren = false;
+	bool reset = false;
 	Vector3D pivot;
 	Vector3D rotation;
 };
@@ -768,6 +774,9 @@ struct ParsedModel {
 	std::vector<ParsedBone> bones;
 	float scaleX;
 	float scaleY;
+	std::vector<std::pair<std::string, std::string>> scriptVariables;
+	std::vector<std::string> scriptInitialize;
+	std::vector<std::string> scriptPreAnimation;
 };
 
 
@@ -833,9 +842,8 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 				}
 			}
 			//printf("read bone: 0x%08zX\n", reader.offset);
-			uint32_t unk_int1 = reader.readVarint(); uint32_t unk_int2 = reader.readVarint(); uint32_t unk_int3 = reader.readVarint();
-			if (unk_int1 != 0 || unk_int2 != 0 || unk_int3 != 0) {
-				printf("unk_int1=%u, unk_int2=%u, unk_int3=%u\n", unk_int1, unk_int2, unk_int3);
+			for (auto& zeroSize : cube.zeroSize) {
+				zeroSize = reader.readVarint() != 0;
 			}
 
 		}
@@ -845,14 +853,11 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 
 		printf("bone offset++ : 0x%08zX\n", reader.offset);
 
-		// TODO: 5 unknown bytes.
-		//if (reader.readVarint() != 0) throw ParserUnknownField();
-		reader.readVarint();
-		if (reader.readVarint() != 0) throw ParserUnknownField();
-		if (reader.readVarint() != 0) throw ParserUnknownField();
-		if (reader.readVarint() != 0) throw ParserUnknownField();
-		// if (reader.readVarint() != 0) throw ParserUnknownField();
-		reader.readVarint(); // 这个有可能是1
+		bone.dontRender = reader.readVarint() != 0;
+		bone.hidden = reader.readVarint() != 0;
+		bone.cubesHidden = reader.readVarint() != 0;
+		bone.hideChildren = reader.readVarint() != 0;
+		bone.reset = reader.readVarint() != 0;
 
 		// pivot: X轴反转，Y Z未反转
 		bone.pivot.x = reader.readFloat();
@@ -895,7 +900,21 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		ParseLegacyYSMInfo(reader);
 	}
 
-	reader.readVarint(); reader.readVarint(); reader.readVarint();
+	uint32_t scriptVariables = reader.readVarint();
+	for (uint32_t i = 0; i < scriptVariables; i++) {
+		model.scriptVariables.emplace_back(reader.readString(), reader.readString());
+	}
+	uint32_t scriptInitialize = reader.readVarint();
+	for (uint32_t i = 0; i < scriptInitialize; i++) {
+		model.scriptInitialize.push_back(reader.readString());
+	}
+	uint32_t scriptPreAnimation = reader.readVarint();
+	for (uint32_t i = 0; i < scriptPreAnimation; i++) {
+		model.scriptPreAnimation.push_back(reader.readString());
+	}
+	if (!model.scriptVariables.empty() || !model.scriptInitialize.empty() || !model.scriptPreAnimation.empty()) {
+		fprintf(stderr, "[Warning] Geometry scripts of '%s' are not exported\n", model.description.identifier.c_str());
+	}
 
 
 	using json = nlohmann::ordered_json;
@@ -1088,7 +1107,9 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 				buttonObj["id"] = id;
 				buttonObj["name"] = reader.readString();
 
-				if (reader.readVarint() != 0)  throw ParserUnknownField();
+				if (std::string sound = reader.readString(); !sound.empty()) {
+					buttonObj["sound"] = std::move(sound);
+				}
 
 				uint32_t config_forms = reader.readVarint();
 				if (config_forms > 0) {
@@ -1216,8 +1237,8 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 				avatarInfo["height"] = reader.readVarint();
 
 				uint32_t image_format = reader.readVarint();
-				uint32_t unk_flag = reader.readVarint();
-				Images::validateImageMetadata(avatarName, reader.offset, image_format, unk_flag);
+				uint32_t frame_count = reader.readVarint();
+				Images::validateImageMetadata(avatarName, reader.offset, image_format, frame_count);
 
 				avatarsMeta.push_back(avatarInfo);
 			}
@@ -1247,7 +1268,7 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 	if (m_format <= 15) return;
 
 
-	if (!gui_foreground.empty() || !gui_background.empty()) { // TODO:为什么这里需要特判，按理来说没数据读取应该是0?
+	if (reader.offset < reader.size) {
 		uint32_t bgCount = reader.readVarint();
 		for (uint32_t i = 0; i < bgCount; i++) {
 			std::string name = reader.readString();
@@ -1274,8 +1295,8 @@ void YSMParserV3::ParseYSMJson(BufferReader& reader)
 			(void)width;
 			(void)height;
 			uint32_t image_format = reader.readVarint();
-			uint32_t unk_flag = reader.readVarint();
-			Images::validateImageMetadata(name, reader.offset, image_format, unk_flag);
+			uint32_t frame_count = reader.readVarint();
+			Images::validateImageMetadata(name, reader.offset, image_format, frame_count);
 		}
 	}
 }
@@ -1606,29 +1627,27 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 		}
 
 		if (m_format > 9) {
-			if(reader.readVarint() != 0){
-				throw ParserUnknownField();
-			}
-
+			auto readOptionalMolang = [&](const char* key) {
+				if (reader.readVarint() == 0) {
+					return;
+				}
+				const uint32_t type = reader.readVarint();
+				if (type == 1) {
+					animObj[key] = reader.readFloat();
+				}
+				else if (type == 2) {
+					animObj[key] = reader.readString();
+				}
+				else if (type != 0) {
+					throw ParserUnknownField();
+				}
+			};
+			readOptionalMolang("start_delay");
+			readOptionalMolang("loop_delay");
+			readOptionalMolang("blend_weight");
 			if (reader.readVarint() != 0) {
-				throw ParserUnknownField();
+				animObj["override_previous_animation"] = reader.readVarint() != 0;
 			}
-
-
-			// blend_weight
-			uint32_t blend_weightMolangs = reader.readVarint();
-			for (uint32_t molangI = 0; molangI < blend_weightMolangs; molangI++) {
-				printf("Finish blend_weightMolangs at: 0x%08zX\n", reader.offset);
-				uint8_t type = reader.readByte();
-				if (type == 0x01) {
-					animObj["blend_weight"] = reader.readFloat();
-				}
-				else if (type == 0x02) {
-					animObj["blend_weight"] = reader.readString();
-				}
-			}
-
-			uint32_t unkint4 = reader.readVarint(); if (unkint4 != 0) { printf("unkint: 0x%08zX\n", reader.offset); throw ParserUnknownField(); }
 		}
 
 		// 读取 Bone 数量 (Varint) "bones"
@@ -2147,8 +2166,8 @@ void YSMParserV3::ParseTextureFiles(BufferReader& reader)
 		printf("Finish Texture at: 0x%08zX\n", reader.offset);
 
 		uint32_t image_format = reader.readVarint();
-		uint32_t unk_flag = reader.readVarint();
-		Images::validateImageMetadata(name, reader.offset, image_format, unk_flag);
+		uint32_t frame_count = reader.readVarint();
+		Images::validateImageMetadata(name, reader.offset, image_format, frame_count);
 
 		uint32_t subTextureSize = reader.readVarint();
 		for (uint32_t i = 0; i < subTextureSize; i++) {
@@ -2160,8 +2179,8 @@ void YSMParserV3::ParseTextureFiles(BufferReader& reader)
 			uint32_t sp_w = reader.readVarint();
 			uint32_t sp_h = reader.readVarint();
 			uint32_t sp_format = reader.readVarint();
-			uint32_t sp_flag = reader.readVarint();
-			Images::validateImageMetadata(name + suffix, reader.offset, sp_format, sp_flag);
+			uint32_t sp_frames = reader.readVarint();
+			Images::validateImageMetadata(name + suffix, reader.offset, sp_format, sp_frames);
 		}
 
 		m_textureFiles.push_back({ name, fileData });
@@ -2184,15 +2203,17 @@ void YSMParserV3::deserialize(const uint8_t* bufferData, size_t size) {
 }
 
 void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
-	uint32_t unk_needSkipBytes = reader.readVarint();
-	reader.offset += unk_needSkipBytes;
+	uint32_t featureCount = reader.readVarint();
+	for (uint32_t i = 0; i < featureCount; ++i) {
+		reader.readVarint();
+	}
 
 	uint32_t modelCount = reader.readVarint();
 	std::vector<uint32_t> modelIds;
 	for (uint32_t i = 0; i < modelCount; ++i) {
 		uint32_t modelId = reader.readVarint();
 		modelIds.push_back(modelId);
-		if (reader.readVarint() != 1) throw ParserUnknownField();
+		if (reader.readVarint() == 0) continue;
 		auto model = ParseModels(reader);
 
 		std::string modelName;
@@ -2212,7 +2233,7 @@ void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
 	for (uint32_t i = 0; i < animationBlobCount; ++i) {
 		uint32_t modelId = reader.readVarint();
 		animIds.push_back(modelId);
-		reader.readVarint();
+		if (reader.readVarint() == 0) continue;
 		auto anim = ParseAnimations(reader);
 		m_animationFiles.push_back({ GetAnimationModelName(modelId, false), anim });
 	}
@@ -2229,7 +2250,7 @@ void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
 		}
 
 		if (m_format < 4) {
-			uint32_t unkk = reader.readVarint(); if (unkk != 0x01) throw ParserUnknownField();
+			if (reader.readVarint() != 1) throw ParserUnknownField();
 		}
 
 		std::vector<uint8_t> fileData = reader.readByteSequence();
@@ -2294,16 +2315,17 @@ void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
 }
 
 void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
-	uint32_t unk_needSkipBytes = reader.readVarint();
-	reader.offset += unk_needSkipBytes;
+	uint32_t featureCount = reader.readVarint();
+	for (uint32_t i = 0; i < featureCount; ++i) {
+		reader.readVarint();
+	}
 
 	uint32_t modelCount = reader.readVarint();
 	std::vector<uint32_t> modelIds;
 	for (uint32_t i = 0; i < modelCount; ++i) {
 		uint32_t modelId = reader.readVarint();
 		modelIds.push_back(modelId);
-		reader.readVarint(); // unk
-
+		if (reader.readVarint() == 0) continue;
 		auto model = ParseModels(reader);
 
 		std::string modelName;
@@ -2319,7 +2341,7 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 	for (uint32_t i = 0; i < animationBlobCount; ++i) {
 		uint32_t modelId = reader.readVarint();
 		animIds.push_back(modelId);
-		reader.readVarint();
+		if (reader.readVarint() == 0) continue;
 		auto anim = ParseAnimations(reader);
 		m_animationFiles.push_back({ GetAnimationModelName(modelId, false), anim });
 	}
@@ -2335,7 +2357,7 @@ void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
 			std::string hash;
 			if (m_format <= 15) {
 				controllerName = "controller";
-				reader.readVarint();
+				if (reader.readVarint() == 0) continue;
 			}
 			else {
 				controllerName = reader.readString();
@@ -2532,7 +2554,7 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 		uint32_t uv_w = reader.readVarint();
 		uint32_t uv_h = reader.readVarint();
 		uint32_t uv_format = reader.readVarint();
-		uint32_t uv_unk2 = reader.readVarint(); // 通常是 1
+		uint32_t uv_frames = reader.readVarint();
 
 		// 子纹理大小
 
@@ -2556,7 +2578,7 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 			uint32_t sp_w = reader.readVarint();
 			uint32_t sp_h = reader.readVarint();
 			uint32_t sp_format = reader.readVarint();
-			uint32_t sp_unk2 = reader.readVarint();
+			uint32_t sp_frames = reader.readVarint();
 		}
 
 
@@ -2639,7 +2661,10 @@ void YSMParserV3::deserializeModern(BufferReader& reader) {
 		}
 	}
 
-	if (reader.readVarint() != 1) throw ParserUnknownField(); // TODO:这个1 是什么？
+	if (reader.readVarint() == 0) {
+		ParseYSMJson(reader);
+		return;
+	}
 
 	// animations
 	uint32_t cnt = reader.readVarint();
