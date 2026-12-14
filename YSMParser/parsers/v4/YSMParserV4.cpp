@@ -1229,6 +1229,16 @@ void YSMParserV4::parse() {
 	}
 }
 
+YSMParser::ExportedFiles YSMParserV4::exportFiles() {
+	ExportedFiles files;
+	for (const auto& entry : m_files) {
+		if (!entry.first.starts_with("_debug/")) {
+			files.push_back(entry);
+		}
+	}
+	return files;
+}
+
 void YSMParserV4::saveToDirectory(std::string output_directory) {
 	namespace fs = std::filesystem;
 	const fs::path root = PathUtils::utf8_to_path(output_directory);

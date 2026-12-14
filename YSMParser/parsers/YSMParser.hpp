@@ -117,6 +117,8 @@ public:
 	virtual void parse() = 0;
 	virtual std::vector<uint8_t> getDecryptedData() = 0;
 	virtual void saveToDirectory(std::string output_directory) = 0;
+	using ExportedFiles = std::vector<std::pair<std::string, std::vector<uint8_t>>>;
+	virtual ExportedFiles exportFiles() = 0;
 	void setVerbose(bool verbose) { m_verbose = verbose; ParserLog::tracing = verbose; }
 	void setDebug(bool debug) { m_debug = debug; }
 	void setFormatJson(bool formatJson) { m_formatJson = formatJson; }

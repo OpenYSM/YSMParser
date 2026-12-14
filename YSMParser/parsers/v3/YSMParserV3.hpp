@@ -16,6 +16,7 @@ public:
 	std::vector<uint8_t> getDecryptedData() override;
 	void parse() override;
 	void saveToDirectory(std::string output_directory) override;
+	ExportedFiles exportFiles() override;
 private:
 	void deserialize(const uint8_t* bufferData, size_t size);
 	void deserializeLegacyV1(BufferReader& reader);

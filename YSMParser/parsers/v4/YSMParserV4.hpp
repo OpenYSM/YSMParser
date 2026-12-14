@@ -21,6 +21,7 @@ public:
 	std::vector<uint8_t> getDecryptedData() override;
 	void parse() override;
 	void saveToDirectory(std::string output_directory) override;
+	ExportedFiles exportFiles() override;
 
 	static bool isContainer(const char* data, size_t size);
 

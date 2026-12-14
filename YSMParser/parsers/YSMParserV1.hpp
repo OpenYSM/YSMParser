@@ -13,6 +13,7 @@ public:
 	int getYSGPVersion() override { return 1; };
 	std::vector<uint8_t> getDecryptedData() override;
 	void saveToDirectory(std::string output_directory) override;
+	ExportedFiles exportFiles() override;
 	void parse() override;
 private:
 	size_t m_size;

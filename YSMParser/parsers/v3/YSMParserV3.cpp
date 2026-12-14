@@ -2908,32 +2908,80 @@ static void saveFile(const std::filesystem::path& filePath, const std::vector<ui
 	}
 }
 
-void YSMParserV3::saveToDirectory(std::string output_directory)
+YSMParser::ExportedFiles YSMParserV3::exportFiles()
 {
 	namespace fs = std::filesystem;
 	const bool useLegacyRootLayout = m_ysmJsonFile.empty();
 
-	fs::path dirPath = PathUtils::utf8_to_path(output_directory);
-	if (!fs::exists(dirPath)) {
-		fs::create_directories(dirPath);
-	}
-
-
-	auto resolveRelativePath = [&](const fs::path& relativePath) -> fs::path {
-		return useLegacyRootLayout ? relativePath.filename() : relativePath;
-		};
-
-	auto makeOutputPath = [&](const fs::path& relativePath) -> fs::path {
-		return dirPath / resolveRelativePath(relativePath);
+	ExportedFiles files;
+	std::unordered_map<std::string, size_t> indices;
+	auto add = [&](fs::path relativePath, const std::vector<uint8_t>& data) {
+		if (useLegacyRootLayout) {
+			relativePath = relativePath.filename();
+		}
+		const auto text = relativePath.generic_u8string();
+		std::string key(text.begin(), text.end());
+		if (const auto it = indices.find(key); it != indices.end()) {
+			files[it->second].second = data;
+			return;
+		}
+		indices.emplace(key, files.size());
+		files.emplace_back(std::move(key), data);
 		};
 
 	if (useLegacyRootLayout) {
 		if (!m_infoJsonFile.empty()) {
-			saveFile(dirPath / "info.json", m_infoJsonFile);
+			add("info.json", m_infoJsonFile);
 		}
 	}
-	else if (!m_ysmJsonFile.empty()) {
-		saveFile(dirPath / "ysm.json", m_ysmJsonFile);
+	else {
+		add("ysm.json", m_ysmJsonFile);
+	}
+
+	auto addMapped = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& items, const fs::path& defaultFolder, const std::string& extension) {
+		for (const auto& item : items) {
+			std::string rawPath = item.first;
+			if (!rawPath.ends_with(extension)) {
+				rawPath += extension;
+			}
+			fs::path p(PathUtils::utf8_to_path(rawPath));
+			std::string safeFilename = sanitizeWindowsFilename(PathUtils::path_to_utf8(p.filename()));
+			add(defaultFolder / (p.parent_path() / PathUtils::utf8_to_path(safeFilename)), item.second);
+		}
+		};
+
+	addMapped(m_soundFiles, "sounds", ".ogg");
+	addMapped(m_functionFiles, "functions", ".molang");
+	addMapped(m_languageFiles, "lang", ".json");
+	addMapped(m_animControllerFiles, "controller", ".json");
+	addMapped(m_modelFiles, "models", ".json");
+	addMapped(m_animationFiles, "animations", ".animation.json");
+	addMapped(m_textureFiles, "textures", ".png");
+	addMapped(m_specialImageFiles, "textures", ".png");
+
+	for (const auto& [name, data] : m_avatarFiles) {
+		add(fs::path("avatar") / PathUtils::utf8_to_path(sanitizeWindowsFilename(name + ".png")), data);
+	}
+
+	for (const auto& item : m_backgroundFiles) {
+		std::string relativePath = item.first;
+		if (!PathUtils::utf8_to_path(relativePath).has_extension()) {
+			relativePath += ".png";
+		}
+		fs::path p(PathUtils::utf8_to_path(relativePath));
+		std::string safeFilename = sanitizeWindowsFilename(PathUtils::path_to_utf8(p.filename()));
+		add(p.parent_path() / PathUtils::utf8_to_path(safeFilename), item.second);
+	}
+
+	return files;
+}
+
+void YSMParserV3::saveToDirectory(std::string output_directory)
+{
+	namespace fs = std::filesystem;
+	const fs::path dirPath = PathUtils::utf8_to_path(output_directory);
+	if (!fs::exists(dirPath)) {
+		fs::create_directories(dirPath);
 	}
 
 	if (isDebug()) {
@@ -2942,51 +2990,8 @@ void YSMParserV3::saveToDirectory(std::string output_directory)
 		saveFile(dirPath / "_debug_m_binaryData.bin", m_binaryData);
 	}
 
-	auto exportMapped = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& items, const fs::path& defaultFolder, const std::string& extension) {
-		for (const auto& item : items) {
-			std::string rawPath = item.first;
-
-			if (!rawPath.ends_with(extension)) {
-				rawPath += extension;
-			}
-
-			fs::path p(PathUtils::utf8_to_path(rawPath));
-			std::string safeFilename = sanitizeWindowsFilename(PathUtils::path_to_utf8(p.filename()));
-			fs::path safeRelativePath = p.parent_path() / PathUtils::utf8_to_path(safeFilename);
-
-			auto fallbackPath = makeOutputPath(defaultFolder / safeRelativePath);
-			saveFile(fallbackPath, item.second);
-		}
-		};
-
-	exportMapped(m_soundFiles, "sounds", ".ogg");
-	exportMapped(m_functionFiles, "functions", ".molang");
-	exportMapped(m_languageFiles, "lang", ".json");
-	exportMapped(m_animControllerFiles, "controller", ".json");
-	exportMapped(m_modelFiles, "models", ".json");
-	exportMapped(m_animationFiles, "animations", ".animation.json");
-	exportMapped(m_textureFiles, "textures", ".png");
-	exportMapped(m_specialImageFiles, "textures", ".png");
-
-	for (auto it = m_avatarFiles.begin(); it != m_avatarFiles.end(); ++it) {
-		std::string safeFilename = sanitizeWindowsFilename(it->first + ".png");
-		fs::path outPath = makeOutputPath(fs::path("avatar") / PathUtils::utf8_to_path(safeFilename));
-		saveFile(outPath, it->second);
-	}
-
-	for (const auto& item : m_backgroundFiles) {
-		std::string relativePath = item.first;
-
-		if (!PathUtils::utf8_to_path(relativePath).has_extension()) {
-			relativePath += ".png";
-		}
-
-		fs::path p(PathUtils::utf8_to_path(relativePath));
-		std::string safeFilename = sanitizeWindowsFilename(PathUtils::path_to_utf8(p.filename()));
-		fs::path safeRelativePath = p.parent_path() / PathUtils::utf8_to_path(safeFilename);
-
-		fs::path outPath = makeOutputPath(safeRelativePath);
-		saveFile(outPath, item.second);
+	for (const auto& [relativePath, data] : exportFiles()) {
+		saveFile(dirPath / PathUtils::utf8_to_path(relativePath), data);
 	}
 }
 

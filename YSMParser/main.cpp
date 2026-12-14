@@ -26,6 +26,8 @@
 #include <exception>
 #include "parsers/exceptions/ParserException.hpp"
 #include "algorithms/CryptoAlgorithms.hpp"
+#include "writers/ProjectFolder.hpp"
+#include "writers/YSMWriter.hpp"
 
 namespace fs = std::filesystem;
 
@@ -58,10 +60,11 @@ constexpr std::string_view kEraseLine = "\x1b[K";
 
 struct FileTask {
     fs::path input_file;
-    fs::path target_output_dir;
+    fs::path target_output;
     std::string relative_input;
     uintmax_t size_bytes = 0;
     bool size_known = false;
+    bool is_folder = false;
 };
 
 struct ExportStats {
@@ -283,33 +286,87 @@ std::string make_relative_utf8(const fs::path& path, const fs::path& base) {
     return PathUtils::path_to_utf8(ec ? path : relative_path);
 }
 
-std::vector<FileTask> collect_file_tasks(const fs::path& input_root, const fs::path& output_root) {
+std::vector<FileTask> collect_file_tasks(const fs::path& input_root, const fs::path& output_root, OutputFormat format) {
     std::vector<FileTask> tasks;
+    const fs::path output_extension = PathUtils::utf8_to_path(std::string(OutputFormats::extension(format)));
 
-    for (const auto& entry : fs::recursive_directory_iterator(input_root)) {
-        if (!entry.is_regular_file()) {
+    auto output_for = [&](fs::path name) {
+        if (!output_extension.empty()) {
+            name += output_extension;
+        }
+        return output_root / name;
+    };
+
+    auto add_folder = [&](const fs::path& folder) {
+        uintmax_t total = 0;
+        bool known = true;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code status_ec;
+            if (!it->is_regular_file(status_ec)) {
+                continue;
+            }
+            std::error_code size_ec;
+            const uintmax_t size = it->file_size(size_ec);
+            if (size_ec) {
+                known = false;
+            }
+            else {
+                total += size;
+            }
+        }
+        known = known && !ec;
+
+        fs::path name = folder.filename();
+        if (name.empty() || name == ".") {
+            name = fs::absolute(folder).lexically_normal().parent_path().filename();
+        }
+        const std::string relative = folder == input_root ? PathUtils::path_to_utf8(name) : make_relative_utf8(folder, input_root);
+        tasks.push_back(FileTask{ folder, output_for(name), relative, total, known, true });
+    };
+
+    if (ProjectFolder::detect(input_root)) {
+        add_folder(input_root);
+        return tasks;
+    }
+
+    for (auto it = fs::recursive_directory_iterator(input_root); it != fs::recursive_directory_iterator(); ++it) {
+        std::error_code status_ec;
+        if (it->is_directory(status_ec)) {
+            std::error_code same_ec;
+            if (fs::equivalent(it->path(), output_root, same_ec)) {
+                it.disable_recursion_pending();
+            }
+            else if (ProjectFolder::detect(it->path())) {
+                add_folder(it->path());
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!it->is_regular_file(status_ec)) {
             continue;
         }
 
-        const std::string extension = to_lower_ascii(entry.path().extension().string());
+        const std::string extension = to_lower_ascii(it->path().extension().string());
         if (extension != ".ysm" && extension != ".mxc") {
             continue;
         }
 
         std::error_code size_ec;
-        const uintmax_t size_bytes = entry.file_size(size_ec);
+        const uintmax_t size_bytes = it->file_size(size_ec);
 
-        fs::path output_name = entry.path().stem();
+        fs::path output_name = it->path().stem();
         if (extension == ".mxc" && to_lower_ascii(output_name.extension().string()) == ".ysm") {
             output_name = output_name.stem();
         }
 
         tasks.push_back(FileTask{
-            entry.path(),
-            output_root / output_name,
-            make_relative_utf8(entry.path(), input_root),
+            it->path(),
+            output_for(output_name),
+            make_relative_utf8(it->path(), input_root),
             size_bytes,
-            !size_ec
+            !size_ec,
+            false
         });
     }
 
@@ -325,7 +382,7 @@ bool has_duplicate_output_directories(const std::vector<FileTask>& tasks) {
     seen.reserve(tasks.size());
 
     for (const auto& task : tasks) {
-        const std::string output_key = PathUtils::path_to_utf8(task.target_output_dir);
+        const std::string output_key = PathUtils::path_to_utf8(task.target_output);
         if (!seen.insert(output_key).second) {
             return true;
         }
@@ -1278,6 +1335,7 @@ int main(int argc, char** argv) {
     bool trace = false;
     bool debug = false;
     bool formatJson = false;
+    std::string output_format = "blockbench";
     unsigned int requested_threads = 0;
 
     app.add_option("-i,--input", input_dir_path, "Path to the input directory.")
@@ -1289,6 +1347,8 @@ int main(int argc, char** argv) {
     app.add_flag("--trace", trace, "Print the raw parser trace (forces --threads 1).");
     app.add_flag("-d,--debug", debug, "Export all binary products (Only for V3).");
     app.add_flag("-f,--format", formatJson, "Format all json (Only for V3).");
+    app.add_option("--output-format", output_format, "Convert every .ysm/.mxc file and model folder to: blockbench (project folder), v1, v2 or v3.")
+        ->check(CLI::IsMember(std::vector<std::string>{ "blockbench", "v1", "v2", "v3" }));
     app.add_option("-j,--threads", requested_threads, "Number of files to process in parallel. 0 = auto.");
 
 #if YSM_WASM_TARGET
@@ -1297,6 +1357,7 @@ int main(int argc, char** argv) {
 
     CLI11_PARSE(app, argc, argv);
     verbose = verbose || !quiet;
+    const OutputFormat output_target = OutputFormats::parse(output_format).value_or(OutputFormat::Blockbench);
 
     Terminal err(stderr);
     Terminal out(stdout);
@@ -1322,9 +1383,9 @@ int main(int argc, char** argv) {
         err.print(Line{ { Tone::Strong, "YSMParser" }, { Tone::Dim, " " YSM_PARSER_VERSION } });
         err.write("\n");
 
-        const std::vector<FileTask> tasks = collect_file_tasks(input_root, output_root);
+        const std::vector<FileTask> tasks = collect_file_tasks(input_root, output_root, output_target);
         if (tasks.empty()) {
-            err.print(Line{ { Tone::Plain, "  No .ysm/.mxc files found in " + PathUtils::path_to_utf8(input_root) } });
+            err.print(Line{ { Tone::Plain, "  No .ysm/.mxc files or model folders found in " + PathUtils::path_to_utf8(input_root) } });
             return 0;
         }
 
@@ -1346,6 +1407,7 @@ int main(int argc, char** argv) {
 
         print_field(err, "Input", PathUtils::path_to_utf8(input_root));
         print_field(err, "Output", PathUtils::path_to_utf8(output_root));
+        print_field(err, "Format", std::string(OutputFormats::name(output_target)));
         print_field(err, "Files", std::to_string(tasks.size()) + "  (" + std::to_string(worker_count)
             + (worker_count == 1 ? " thread)" : " threads)"));
         err.write("\n");
@@ -1398,21 +1460,66 @@ int main(int argc, char** argv) {
             {
                 ParserLog::Scope log_scope(report.warnings, report.notes);
                 try {
-                    if (!fs::exists(task.target_output_dir)) {
-                        fs::create_directories(task.target_output_dir);
+                    if (output_target == OutputFormat::Blockbench) {
+                        if (!fs::exists(task.target_output)) {
+                            fs::create_directories(task.target_output);
+                        }
+                        if (task.is_folder) {
+                            report.kind = "dir";
+                            const ProjectFiles files = ProjectFolder::load(task.input_file);
+                            close_stage(report.parse_seconds);
+                            ProjectFolder::save(files, task.target_output);
+                            close_stage(report.export_seconds);
+                        }
+                        else {
+                            auto parser = YSMParserFactory::Create(PathUtils::path_to_utf8(task.input_file));
+                            parser->setVerbose(trace);
+                            parser->setDebug(debug);
+                            parser->setFormatJson(formatJson);
+                            report.kind = "v" + std::to_string(parser->getYSGPVersion());
+
+                            parser->parse();
+                            close_stage(report.parse_seconds);
+
+                            parser->saveToDirectory(PathUtils::path_to_utf8(task.target_output));
+                            close_stage(report.export_seconds);
+                        }
                     }
+                    else {
+                        ProjectFiles files;
+                        if (task.is_folder) {
+                            report.kind = "dir";
+                            files = ProjectFolder::load(task.input_file);
+                        }
+                        else {
+                            auto parser = YSMParserFactory::Create(PathUtils::path_to_utf8(task.input_file));
+                            parser->setVerbose(trace);
+                            parser->setFormatJson(formatJson);
+                            report.kind = "v" + std::to_string(parser->getYSGPVersion());
+                            parser->parse();
+                            files = parser->exportFiles();
+                        }
+                        close_stage(report.parse_seconds);
 
-                    auto parser = YSMParserFactory::Create(PathUtils::path_to_utf8(task.input_file));
-                    parser->setVerbose(trace);
-                    parser->setDebug(debug);
-                    parser->setFormatJson(formatJson);
-                    report.kind = "v" + std::to_string(parser->getYSGPVersion());
-
-                    parser->parse();
-                    close_stage(report.parse_seconds);
-
-                    parser->saveToDirectory(PathUtils::path_to_utf8(task.target_output_dir));
-                    close_stage(report.export_seconds);
+                        const std::vector<uint8_t> encoded = YSMWriterFactory::Create(output_target)->write(files);
+                        std::error_code same_ec;
+                        if (fs::equivalent(task.input_file, task.target_output, same_ec)) {
+                            throw std::runtime_error("Output would overwrite the input file");
+                        }
+                        if (task.target_output.has_parent_path()) {
+                            fs::create_directories(task.target_output.parent_path());
+                        }
+                        std::ofstream output(task.target_output, std::ios::out | std::ios::binary | std::ios::trunc);
+                        if (!output.is_open()) {
+                            throw std::runtime_error("Failed to write " + PathUtils::path_to_utf8(task.target_output));
+                        }
+                        output.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+                        output.close();
+                        if (!output) {
+                            throw std::runtime_error("Failed to write " + PathUtils::path_to_utf8(task.target_output));
+                        }
+                        close_stage(report.export_seconds);
+                    }
 
                     report.success = true;
                 }
@@ -1433,7 +1540,12 @@ int main(int argc, char** argv) {
                 close_stage(report.parse_seconds);
             }
             if (report.success) {
-                report.exported = collect_output(task.target_output_dir);
+                if (output_target == OutputFormat::Blockbench) {
+                    report.exported = collect_output(task.target_output);
+                }
+                else {
+                    report.exported.total = 1;
+                }
             }
             report.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - file_start).count();
             view.finish(worker, report);

@@ -75,6 +75,11 @@ std::vector<uint8_t> YSMParserV1::getDecryptedData() {
     return m_decryptedData;
 }
 
+YSMParser::ExportedFiles YSMParserV1::exportFiles()
+{
+    return ExportedFiles(m_resources.begin(), m_resources.end());
+}
+
 void YSMParserV1::saveToDirectory(std::string output_directory)
 {
     namespace fs = std::filesystem;
