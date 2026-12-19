@@ -28,4 +28,4 @@ struct BlockbenchCube {
 	std::map<std::string, UVBox> uv;
 };
 
-BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, float original_inflate = 0.0f, int texture_width = 512, int texture_height = 512);
+BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, float original_inflate = 0.0f, float texture_width = 512, float texture_height = 512);

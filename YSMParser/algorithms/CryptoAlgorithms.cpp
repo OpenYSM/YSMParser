@@ -1,5 +1,6 @@
 #include "CryptoAlgorithms.hpp"
 #include <random>
+#include <memory>
 #include <city.h>
 #include <zstd.h>
 #include "../parsers/YSMParser.hpp"
@@ -134,7 +135,7 @@ std::vector<uint8_t> MT19937Xor_Decrypt(const std::vector<uint8_t>& data, const 
 
 std::vector<uint8_t> DecompressZstd(const std::vector<uint8_t>& compressed_data) {
 	auto washed_data = YsmZstd::wash(compressed_data);
-	ZSTD_DCtx* dctx = ZSTD_createDCtx();
+	std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
 	if (dctx == nullptr) {
 		throw std::runtime_error("Failed to create ZSTD decompression context!");
 	}
@@ -146,20 +147,19 @@ std::vector<uint8_t> DecompressZstd(const std::vector<uint8_t>& compressed_data)
 	size_t const outBuffSize = ZSTD_DStreamOutSize();
 	std::vector<uint8_t> outBuff(outBuffSize);
 
-	while (input.pos < input.size) {
+	for (;;) {
 		ZSTD_outBuffer output = { outBuff.data(), outBuff.size(), 0 };
-
-		size_t const ret = ZSTD_decompressStream(dctx, &output, &input);
-
+		const size_t ret = ZSTD_decompressStream(dctx.get(), &output, &input);
 		if (ZSTD_isError(ret)) {
-			ZSTD_freeDCtx(dctx);
 			throw std::runtime_error(std::string("ZSTD decompression failed: ") + ZSTD_getErrorName(ret));
 		}
-
 		decompressed_data.insert(decompressed_data.end(), outBuff.begin(), outBuff.begin() + output.pos);
+		if (!ret) {
+			if (input.pos != input.size) throw std::runtime_error("Trailing ZSTD data");
+			break;
+		}
+		if (input.pos == input.size && output.pos < output.size) throw std::runtime_error("Truncated ZSTD frame");
 	}
-
-	ZSTD_freeDCtx(dctx);
 
 	return decompressed_data;
 }

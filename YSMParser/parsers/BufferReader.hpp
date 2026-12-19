@@ -45,7 +45,7 @@ struct BufferReader {
 		return data[offset++];
 	}
 	uint16_t readWordLE() {
-		if (offset + 1 >= size)
+		if (remaining() < 2)
 		{
 			throw ParserIndexOutOfBoundException();
 		}
@@ -56,18 +56,41 @@ struct BufferReader {
 		return result;
 	}
 
+	size_t remaining() const {
+		if (offset > size) throw ParserIndexOutOfBoundException();
+		return size - offset;
+	}
+
 	uint64_t readVarint() {
 		uint64_t value = 0;
-		uint64_t shift = 0;
-		uint8_t byte;
+		for (unsigned i = 0; i < 10; ++i) {
+			const auto byte = readByte();
+			if (i == 9 && byte > 1) throw std::runtime_error("Varint overflow");
+			value |= uint64_t(byte & 0x7f) << (7 * i);
+			if (!(byte & 0x80)) {
+				if (i && byte == 0) throw std::runtime_error("Non-canonical varint");
+				return value;
+			}
+		}
+		throw ParserCorruptedDataException();
+	}
 
-		do {
-			byte = readByte();
-			value |= (uint64_t(byte & 0x7F) << shift);
-			shift += 7;
-		} while (byte & 0x80);
+	uint32_t readU32(uint32_t maxValue = UINT32_MAX) {
+		const auto value = readVarint();
+		if (value > maxValue) throw std::runtime_error("Unexpected value at byte " + std::to_string(offset));
+		return static_cast<uint32_t>(value);
+	}
 
-		return value;
+	uint32_t readCount(size_t minBytes = 1) {
+		const auto count = readU32();
+		if (count > remaining() / minBytes) throw ParserIndexOutOfBoundException();
+		return count;
+	}
+
+	bool readBool() {
+		const auto value = readByte();
+		if (value > 1) throw std::runtime_error("Invalid boolean at byte " + std::to_string(offset - 1));
+		return value != 0;
 	}
 
 	Vector3D readVector3D() {
@@ -78,70 +101,59 @@ struct BufferReader {
 		return vec;
 	}
 
-	float readFloat() {
-		if (offset + 4 > size)
-		{
-			throw ParserIndexOutOfBoundException();
-		}
+	float readFloat(bool allowPositiveInfinity = false) {
+		const auto bits = readDword();
 		float f;
-		std::memcpy(&f, &data[offset], 4);
-		offset += 4;
+		std::memcpy(&f, &bits, sizeof(f));
+		if (!std::isfinite(f) && !(allowPositiveInfinity && f > 0))
+			throw std::runtime_error("Invalid float at byte " + std::to_string(offset - 4));
 		return f;
 	}
 
 	uint32_t readDword() {
-		if (offset + 4 > size)
-		{
-			throw ParserIndexOutOfBoundException();
-		}
-		uint32_t r = (*(uint32_t*)(data + offset));
+		if (remaining() < 4) throw ParserIndexOutOfBoundException();
+		const auto value = MemoryUtils::readLE<uint32_t>(reinterpret_cast<const char*>(data), offset);
 		offset += 4;
-		return r;
+		return value;
+	}
+
+	std::string readStringBytes() {
+		const auto len = readU32(16u << 20);
+		if (len > remaining()) throw ParserIndexOutOfBoundException();
+		std::string s(reinterpret_cast<const char*>(data + offset), len);
+		offset += len;
+		return s;
 	}
 
 	std::string readString() {
-		uint32_t len = readVarint();
-
-		if (len == 0) return "";
-
-		if (offset + len > size) {
-			throw std::runtime_error("Buffer overflow while reading string");
+		auto text = readStringBytes();
+		for (size_t i = 0; i < text.size();) {
+			const auto first = static_cast<uint8_t>(text[i++]);
+			if (first < 0x80) continue;
+			if (first < 0xc2 || first > 0xf4) throw std::runtime_error("Invalid UTF-8 prefix");
+			const size_t length = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+			if (length > text.size() - i) throw std::runtime_error("Truncated UTF-8 sequence");
+			const auto second = static_cast<uint8_t>(text[i]);
+			if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
+				(first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90))
+				throw std::runtime_error("Invalid UTF-8 code point");
+			for (size_t j = 0; j < length; ++j) {
+				if ((text[i++] & 0xc0) != 0x80) throw std::runtime_error("Invalid UTF-8 continuation");
+			}
 		}
-
-		std::string s((const char*)&data[offset], len);
-		offset += len;
-		return s;
+		return text;
 	}
 
-	std::vector<uint8_t> readByteSequence() {
-		uint32_t len = readVarint();
-		ParserLog::tracef("len=%i\n", len);
-		if (offset + len > size) {
-			throw ParserIndexOutOfBoundException();
-		}
-
-		if (len == 0) return {};
-		std::vector<uint8_t> s(data + offset, data + offset + len);
-		offset += len;
-
-		ParserLog::tracef("Last element: 0x%02X\n", s.back());
-
-		return s;
+	std::vector<uint8_t> readByteSequence(uint32_t limit = UINT32_MAX) {
+		return readBytesExactly(readU32(limit));
 	}
 
 	std::vector<uint8_t> readBytesExactly(uint64_t len) {
-		if (offset + len > size) {
-			throw ParserIndexOutOfBoundException();
-		}
-
-		if (len == 0) return {};
-		std::vector<uint8_t> s(len, 0);
-		std::copy(data + offset, data + offset + len, s.begin());
-		offset += len;
-
-		ParserLog::tracef("Last element: 0x%02X\n", s.back());
-
-		return s;
+		if (len > remaining()) throw ParserIndexOutOfBoundException();
+		if (!len) return {};
+		std::vector<uint8_t> bytes(data + offset, data + offset + len);
+		offset += static_cast<size_t>(len);
+		return bytes;
 	}
 
 	bool isEOF() { return offset >= size; }

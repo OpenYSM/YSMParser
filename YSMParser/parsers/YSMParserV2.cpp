@@ -1,6 +1,6 @@
 #include "YSMParserV2.hpp"
 #include <stdexcept>
-#include <md5.h>
+#include "../algorithms/Digest.hpp"
 #include <zlib.h>
 #include <base64.h>
 #include <algorithm>
@@ -153,37 +153,46 @@ void YSMParserV2::saveToDirectory(std::string output_directory)
 
 void YSMParserV2::parse() {
     using namespace MemoryUtils;
-    if (!m_buffer || m_size == 0) return;
+    if (!m_buffer || m_size < 24) throw ParserInvalidFileFormatException();
     char* ip = m_buffer.get();
-    size_t offset = 0;
-    // Skip Header [Magic, Version]
-    offset += 8;
-    
-	std::memcpy(m_key.data(), ip + offset, 16);
-    offset += 16;
-
+    if (std::memcmp(ip, "YSGP", 4) != 0 || MemoryUtils::readBE<uint32_t>(ip, 4) != 2)
+        throw ParserUnSupportVersionException();
+    const auto digest = Digest::md5(ip + 24, m_size - 24);
+    if (std::memcmp(ip + 8, digest.data(), digest.size()) != 0) throw ParserCorruptedDataException();
+    size_t offset = 24;
+    auto require = [&](size_t length) {
+        if (length > m_size - offset) throw ParserIndexOutOfBoundException();
+    };
+    m_resources.clear();
     while (offset < m_size)
     {
+        require(4);
         uint32_t strSize = readBE<uint32_t>(ip + offset, 0);
         offset += sizeof(uint32_t);
 
+        require(strSize);
         std::string b64 = readStr(ip, offset, strSize);
         std::string fileName = base64_decode(b64);
         offset += strSize;
 
+        require(8);
         uint32_t dataLen = readBE<uint32_t>(ip + offset, 0);
         offset += sizeof(uint32_t);
 
         uint32_t encryptedKeyLength = readBE<uint32_t>(ip + offset, 0);
         offset += sizeof(uint32_t);
-        if (encryptedKeyLength != 0x20) throw ParserInvalidFileFormatException();
+        if (encryptedKeyLength < 16 || encryptedKeyLength % 16) throw ParserInvalidFileFormatException();
+        require(encryptedKeyLength);
 
         std::vector<uint8_t> encryptedKey(m_buffer.get() + offset, ip + offset + encryptedKeyLength);
         offset += encryptedKeyLength;
 
+        require(16);
         std::vector<uint8_t> ivBytes(m_buffer.get() + offset, m_buffer.get() + offset + 16);
         offset += 16;
 
+        if (!dataLen || dataLen % 16) throw ParserInvalidFileFormatException();
+        require(dataLen);
         std::vector<uint8_t> encryptedData(m_buffer.get() + offset, m_buffer.get() + offset + dataLen);
         offset += dataLen;
         auto md5Digest = calculateMD5(encryptedData);
@@ -191,8 +200,10 @@ void YSMParserV2::parse() {
         std::vector<uint8_t> randomKey(16, 0);
         jRandom.nextBytes(randomKey);
         auto realKey = aesDecrypt(randomKey, ivBytes, encryptedKey);
+        realKey.resize(16);
         auto decrypted = aesDecrypt(realKey, ivBytes, encryptedData);
         auto decompressed = zlibDecompress(decrypted);
-        m_resources.emplace(fileName, std::move(decompressed));
+        if (!m_resources.emplace(fileName, std::move(decompressed)).second)
+            throw std::runtime_error("Duplicate resource: " + fileName);
     }
 }

@@ -2,7 +2,7 @@
 #include "ProjectJson.hpp"
 #include "../../algorithms/Digest.hpp"
 #include "../../parsers/YSMParser.hpp"
-#include <webp/decode.h>
+#include "../../algorithms/ImageInfo.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -64,78 +64,43 @@ std::string windowsSeparators(std::string path) {
 	return path;
 }
 
-uint32_t readBE32(const std::vector<uint8_t>& data, size_t offset) {
-	return (uint32_t{ data[offset] } << 24) | (uint32_t{ data[offset + 1] } << 16) | (uint32_t{ data[offset + 2] } << 8) | uint32_t{ data[offset + 3] };
-}
-
-uint32_t readLE32(const std::vector<uint8_t>& data, size_t offset) {
-	return uint32_t{ data[offset] } | (uint32_t{ data[offset + 1] } << 8) | (uint32_t{ data[offset + 2] } << 16) | (uint32_t{ data[offset + 3] } << 24);
-}
-
-uint16_t readBE16(const std::vector<uint8_t>& data, size_t offset) {
-	return static_cast<uint16_t>((data[offset] << 8) | data[offset + 1]);
-}
-
 Image probeImage(std::string name, const std::vector<uint8_t>& data, const std::string& path) {
 	Image image;
 	image.name = std::move(name);
-	image.data = data;
 	image.hash = Digest::sha256Hex(data.data(), data.size());
-	const size_t size = data.size();
-	if (size >= 24 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
-		image.format = 2;
-		image.width = readBE32(data, 16);
-		image.height = readBE32(data, 20);
-	}
-	else if (size >= 26 && data[0] == 'B' && data[1] == 'M') {
-		image.format = 1;
-		image.width = readLE32(data, 18);
-		const auto height = static_cast<int32_t>(readLE32(data, 22));
-		image.height = static_cast<uint32_t>(height < 0 ? -height : height);
-	}
-	else if (size >= 4 && data[0] == 0xFF && data[1] == 0xD8) {
-		image.format = 3;
-		size_t pos = 2;
-		while (pos + 9 < size) {
-			if (data[pos] != 0xFF) {
-				++pos;
-				continue;
+	try {
+		if (data.size() >= 54 && std::memcmp(data.data(), "BM", 2) == 0) {
+			const auto* raw = reinterpret_cast<const char*>(data.data());
+			const auto start = MemoryUtils::readLE<uint32_t>(raw, 10);
+			const auto height = static_cast<int32_t>(MemoryUtils::readLE<uint32_t>(raw, 22));
+			const auto bits = MemoryUtils::readLE<uint16_t>(raw, 28);
+			if (start < 54 || start > data.size() || MemoryUtils::readLE<uint32_t>(raw, 14) < 40 ||
+				(bits != 24 && bits != 32) || MemoryUtils::readLE<uint32_t>(raw, 30) != 0)
+				throw std::runtime_error("Unsupported BMP layout");
+			image.format = 1;
+			image.width = MemoryUtils::readLE<uint32_t>(raw, 18);
+			image.height = static_cast<uint32_t>(std::abs(int64_t(height)));
+			validateImageSize(image.width, image.height);
+			const auto stride = (image.width * (bits / 8) + 3u) & ~3u;
+			if (stride * image.height > data.size() - start) throw std::runtime_error("Truncated BMP");
+			image.data.reserve(image.width * image.height * 4u);
+			for (uint32_t y = 0; y < image.height; ++y) {
+				const auto row = start + (height < 0 ? y : image.height - 1 - y) * stride;
+				for (uint32_t x = 0; x < image.width; ++x) {
+					const auto i = row + x * (bits / 8);
+					image.data.insert(image.data.end(), { data[i + 2], data[i + 1], data[i], bits == 32 ? data[i + 3] : uint8_t(255) });
+				}
 			}
-			const uint8_t marker = data[pos + 1];
-			if (marker == 0xD8 || marker == 0x01 || marker == 0xFF || (marker >= 0xD0 && marker <= 0xD7)) {
-				pos += marker == 0xFF ? 1 : 2;
-				continue;
-			}
-			const uint16_t length = readBE16(data, pos + 2);
-			if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
-				image.height = readBE16(data, pos + 5);
-				image.width = readBE16(data, pos + 7);
-				break;
-			}
-			pos += 2 + length;
+		} else {
+			const auto info = encodedImageInfo(data);
+			validateImageSize(info.width, info.height);
+			image.format = info.format;
+			image.width = info.width;
+			image.height = info.height;
+			image.data = data;
 		}
-	}
-	else if (size >= 12 && std::memcmp(data.data(), "RIFF", 4) == 0 && std::memcmp(data.data() + 8, "WEBP", 4) == 0) {
-		image.format = 4;
-		int width = 0;
-		int height = 0;
-		if (WebPGetInfo(data.data(), size, &width, &height)) {
-			image.width = static_cast<uint32_t>(width);
-			image.height = static_cast<uint32_t>(height);
-		}
-	}
-	else if (size >= 12 && std::memcmp(data.data() + 4, "ftyp", 4) == 0) {
-		image.format = 5;
-		for (size_t pos = 8; pos + 16 <= size; ++pos) {
-			if (std::memcmp(data.data() + pos, "ispe", 4) == 0) {
-				image.width = readBE32(data, pos + 8);
-				image.height = readBE32(data, pos + 12);
-				break;
-			}
-		}
-	}
-	if (image.format == 0) {
-		throw std::runtime_error("Unsupported image format: " + path);
+	} catch (const std::runtime_error& e) {
+		throw std::runtime_error(path + ": " + e.what());
 	}
 	return image;
 }
@@ -240,7 +205,7 @@ private:
 	static uint32_t animationType(const std::string& key) {
 		static const std::unordered_map<std::string, uint32_t> kTypes = {
 			{ "main", 1 }, { "arm", 2 }, { "extra", 3 }, { "tac", 4 }, { "arrow", 5 }, { "carryon", 6 }, { "parcool", 7 },
-			{ "swem", 8 }, { "slashblade", 9 }, { "tlm", 10 }, { "fp.arm", 11 }, { "fp_arm", 11 }, { "immersive_melodies", 12 },
+			{ "swem", 8 }, { "slashblade", 9 }, { "tlm", 10 }, { "fp.arm", 11 }, { "fp_arm", 11 }, { "im", 12 }, { "immersive_melodies", 12 },
 			{ "irons_spell_books", 13 }, { "iss", 13 }
 		};
 		const auto it = kTypes.find(key);
@@ -322,7 +287,7 @@ private:
 			return frame;
 		}
 		const std::string lerp = textOf(value, "lerp_mode");
-		frame.lerp = lerp == "catmullrom" ? 2 : lerp == "step" ? 1 : 0;
+		frame.lerp = lerp == "catmullrom" ? 2 : lerp == "linear" || lerp == "step" ? 1 : 0;
 		const json* pre = member(value, "pre");
 		const json* post = member(value, "post");
 		if (pre != nullptr && post != nullptr) {
@@ -375,7 +340,7 @@ private:
 			}
 			if (const json* loop = member(body, "loop")) {
 				const std::string mode = asText(*loop);
-				animation.loop = mode == "true" ? 1 : mode == "hold_on_last_frame" ? 3 : 0;
+				animation.loop = mode == "true" ? 1 : mode == "hold_on_last_frame" ? 3 : 2;
 			}
 			animation.startDelay = optionalMolang(body, "start_delay");
 			animation.loopDelay = optionalMolang(body, "loop_delay");
@@ -420,7 +385,8 @@ private:
 	ControllerFile parseControllerFile(const std::vector<uint8_t>& data, std::string_view path) const {
 		const json root = parseJson(data, path);
 		ControllerFile file;
-		file.name = fileStem(path);
+		file.name = withoutExtension(normalizePath(path));
+		if (file.name.starts_with("controller/")) file.name.erase(0, 11);
 		file.hash = Digest::sha256Hex(data.data(), data.size());
 		const json* controllers = member(root, "animation_controllers");
 		if (controllers == nullptr || !controllers->is_object()) return file;
@@ -586,11 +552,17 @@ private:
 			if (const json* offset = member(*description, "visible_bounds_offset"); offset != nullptr && offset->is_array()) {
 				for (const auto& value : *offset) geometry.boundsOffset.push_back(static_cast<float>(asNumber(value, 0.0)));
 			}
-			if (type == 1) {
-				if (const json* info = member(*description, "ysm_extra_info"); info != nullptr && info->is_object()) {
-					applyLegacyInfo(*info, false);
-				}
+			geometry.heightScale = static_cast<float>(numberOf(*description, "height_scale", 0.7));
+			geometry.widthScale = static_cast<float>(numberOf(*description, "width_scale", 0.7));
+			if (const auto* info = member(*description, "ysm_extra_info"); info && info->is_object()) {
+				geometry.extraInfo = *info;
+				if (type == 1 && !find("ysm.json")) applyLegacyInfo(*info, false);
 			}
+		}
+		if (const auto* scripts = member(*body, "scripts")) {
+			geometry.variables = textPairs(member(*scripts, "variables"));
+			geometry.initialize = textList(member(*scripts, "initialize"));
+			geometry.preAnimation = textList(member(*scripts, "pre_animation"));
 		}
 
 		const json* bones = member(*body, "bones");
@@ -605,6 +577,9 @@ private:
 			const auto rotation = floats3(boneJson, "rotation");
 			bone.rotation = { -radians(rotation[0]), -radians(rotation[1]), radians(rotation[2]) };
 			bone.flags[0] = flagOf(boneJson, "neverRender", false) ? 1 : 0;
+			bone.flags[1] = flagOf(boneJson, "hidden", false);
+			bone.flags[2] = flagOf(boneJson, "cubes_hidden", false);
+			bone.flags[3] = flagOf(boneJson, "hide_children", false);
 			bone.flags[4] = flagOf(boneJson, "reset", false) ? 1 : 0;
 			const float boneInflate = static_cast<float>(numberOf(boneJson, "inflate", 0.0));
 			const bool boneMirror = flagOf(boneJson, "mirror", false);
@@ -657,6 +632,9 @@ private:
 							cube.flags[axis] = std::abs(size[axis]) < 3e-4f ? 1 : 0;
 						}
 					}
+					if (const auto* flags = member(cubeJson, "zero_size"); flags && flags->is_array() && flags->size() == 3) {
+						for (int axis = 0; axis < 3; ++axis) cube.flags[axis] = asFlag((*flags)[axis], false);
+					}
 					bone.cubes.push_back(std::move(cube));
 				}
 			}
@@ -668,7 +646,7 @@ private:
 	void applyLegacyInfo(const json& info, bool overwrite) {
 		if (member(info, "name") != nullptr && (overwrite || m_model.name.empty())) m_model.name = textOf(info, "name");
 		if (member(info, "tips") != nullptr && (overwrite || m_model.tips.empty())) m_model.tips = textOf(info, "tips");
-		if (member(info, "license") != nullptr && (overwrite || m_model.licenseDesc.empty())) m_model.licenseDesc = textOf(info, "license");
+		if (member(info, "license") != nullptr && (overwrite || m_model.licenseType.empty())) m_model.licenseType = textOf(info, "license");
 		if (member(info, "free") != nullptr && (overwrite || !m_model.free)) m_model.free = flagOf(info, "free", false);
 		if (const json* authors = member(info, "authors"); authors != nullptr && authors->is_array() && (overwrite || m_model.authors.empty())) {
 			m_model.authors.clear();
@@ -686,11 +664,26 @@ private:
 		}
 	}
 
+	void parseSourceInfo(const json& root) {
+		if (const auto* source = member(root, "_ysm")) {
+			if (const auto* info = member(*source, "export_info")) m_model.exportInfo = *info;
+			for (const auto& [name, path] : textPairs(member(*source, "avatars"))) {
+				if (find(path)) m_model.extraAvatars.push_back(loadImage(name, path, "avatar"));
+			}
+			m_model.orderInfo = textOf(*source, "order_info");
+			const auto version = numberOf(*source, "format", kFormat);
+			if (version >= 1 && version <= kFormat) m_model.originVersion = static_cast<uint32_t>(version);
+		}
+	}
+
 	void parseYsmJson(const json& root) {
+		parseSourceInfo(root);
+		m_model.hasMetadata = member(root, "metadata") != nullptr;
 		if (const json* metadata = member(root, "metadata")) parseMetadata(*metadata);
 		if (const json* properties = member(root, "properties")) parseProperties(*properties);
 		if (const json* files = member(root, "files")) {
 			if (const json* player = member(*files, "player")) parsePlayer(*player);
+			if (const json* arrow = member(*files, "arrow")) parseSubEntities(json{ { "arrow", *arrow } }, m_model.projectiles, "projectile");
 			if (const json* vehicles = member(*files, "vehicles")) parseSubEntities(*vehicles, m_model.vehicles, "vehicle");
 			for (const char* key : { "projectiles", "SubEntity", "sub_entities" }) {
 				if (const json* projectiles = member(*files, key)) parseSubEntities(*projectiles, m_model.projectiles, "projectile");
@@ -739,7 +732,9 @@ private:
 		m_model.previewAnimation = textOf(properties, "preview_animation");
 		m_model.free = flagOf(properties, "free", false);
 		m_model.renderLayersFirst = flagOf(properties, "render_layers_first", false);
-		m_model.allCutout = flagOf(properties, "all_cutout", false);
+		m_model.allCutout = flagOf(properties, "force_culling", flagOf(properties, "all_cutout", false));
+		const auto origin = numberOf(properties, "origin_ver", m_model.originVersion);
+		if (origin >= 1 && origin <= UINT32_MAX && origin == std::floor(origin)) m_model.originVersion = static_cast<uint32_t>(origin);
 		m_model.disablePreviewRotation = flagOf(properties, "disable_preview_rotation", false);
 		m_model.guiNoLighting = flagOf(properties, "gui_no_lighting", false);
 		m_model.mergeMultilineExpr = flagOf(properties, "merge_multiline_expr", false);
@@ -834,16 +829,7 @@ private:
 			if (const auto* data = controllerPath.empty() ? nullptr : require(controllerPath, "controller")) {
 				entity.controller = parseControllerFile(*data, controllerPath);
 			}
-			const std::string signature = entity.geometry.hash + "|" + entity.texture.base.hash + "|" + (entity.animation ? entity.animation->hash : "") + "|" + (entity.controller ? entity.controller->hash : "");
-			auto existing = std::find_if(target.begin(), target.end(), [&](const SubEntity& other) {
-				return other.geometry.hash + "|" + other.texture.base.hash + "|" + (other.animation ? other.animation->hash : "") + "|" + (other.controller ? other.controller->hash : "") == signature;
-			});
-			if (existing != target.end()) {
-				existing->ids.insert(existing->ids.end(), entity.ids.begin(), entity.ids.end());
-			}
-			else {
-				target.push_back(std::move(entity));
-			}
+			target.push_back(std::move(entity));
 		}
 	}
 
@@ -854,7 +840,22 @@ private:
 			throw std::runtime_error("Model folder has neither ysm.json nor main.json + arm.json");
 		}
 		if (const auto* info = find("info.json")) {
-			applyLegacyInfo(parseJson(*info, "info.json"), true);
+			const auto root = parseJson(*info, "info.json");
+			parseSourceInfo(root);
+			applyLegacyInfo(root, true);
+			if (const auto* source = member(root, "_ysm")) {
+				if (const auto* files = member(*source, "files")) {
+					if (const auto* player = member(*files, "player")) parsePlayer(*player);
+					if (const auto* arrow = member(*files, "arrow"))
+						parseSubEntities(json{ { "arrow", *arrow } }, m_model.projectiles, "projectile");
+					if (!m_model.textures.empty()) m_model.defaultTexture = m_model.textures.front().base.name;
+					if (m_model.mainModel) {
+						m_model.widthScale = m_model.mainModel->widthScale;
+						m_model.heightScale = m_model.mainModel->heightScale;
+					}
+					return;
+				}
+			}
 		}
 		m_model.mainModel = parseGeometry(*mainData, "main.json", 1);
 		m_model.armModel = parseGeometry(*armData, "arm.json", 2);
