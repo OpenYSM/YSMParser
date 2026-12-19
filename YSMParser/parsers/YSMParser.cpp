@@ -21,13 +21,12 @@ std::unique_ptr<YSMParser> YSMParserFactory::Create(const std::string& path)
 	if (!file.is_open()) {
 		throw std::runtime_error("Failed to open file, check if path exists and encoding is correct.");
 	}
-	size_t size = file.tellg();
+	const auto length = file.tellg();
+	if (length < 8 || static_cast<uintmax_t>(length) > SIZE_MAX) throw ParserInvalidFileFormatException();
+	const size_t size = static_cast<size_t>(length);
 	file.seekg(0, std::ios::beg);
 	auto buffer = std::make_unique<char[]>(size);
-	file.read(buffer.get(), size);
-	if (size < 8) {
-		throw ParserInvalidFileFormatException();
-	}
+	if (!file.read(buffer.get(), size)) throw ParserCorruptedDataException();
 
 	if (YSMParserV4::isContainer(buffer.get(), size))
 	{
@@ -55,7 +54,7 @@ std::unique_ptr<YSMParser> YSMParserFactory::Create(const char* data, size_t siz
 {
 	using namespace MemoryUtils;
 
-	if (size < 8) {
+	if (!data || size < 8) {
 		throw ParserInvalidFileFormatException();
 	}
 

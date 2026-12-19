@@ -122,6 +122,10 @@ struct Geometry {
 	float boundsWidth = 0.0f;
 	float boundsHeight = 0.0f;
 	std::vector<float> boundsOffset;
+	float heightScale = 0.7f, widthScale = 0.7f;
+	json extraInfo;
+	std::vector<std::pair<std::string, std::string>> variables;
+	std::vector<std::string> initialize, preAnimation;
 	std::vector<Bone> bones;
 };
 
@@ -165,11 +169,16 @@ struct Model {
 	std::optional<Geometry> mainModel;
 	std::optional<Geometry> armModel;
 	std::string folderHash;
+	uint32_t originVersion = kFormat;
+	std::string orderInfo;
+	json exportInfo;
+	bool hasMetadata = true;
 	std::string name;
 	std::string tips;
 	std::string licenseType;
 	std::string licenseDesc;
 	std::vector<Author> authors;
+	std::vector<Image> extraAvatars;
 	std::vector<std::pair<std::string, std::string>> links;
 	float widthScale = 0.7f;
 	float heightScale = 0.7f;

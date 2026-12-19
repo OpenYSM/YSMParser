@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace YSMV3 {
 namespace {
@@ -149,6 +150,13 @@ void writeLayers(BufferWriter& out, const Texture& texture) {
 	}
 }
 
+void writePairs(BufferWriter& out, const std::vector<std::pair<std::string, std::string>>& pairs);
+
+void writeStrings(BufferWriter& out, const std::vector<std::string>& values) {
+	out.varint(values.size());
+	for (const auto& value : values) out.str(value);
+}
+
 void writeGeometry(BufferWriter& out, const Geometry& geometry) {
 	out.str(geometry.hash);
 	out.varint(geometry.bones.size());
@@ -179,12 +187,21 @@ void writeGeometry(BufferWriter& out, const Geometry& geometry) {
 	out.f32(geometry.boundsWidth);
 	out.varint(geometry.boundsOffset.size());
 	for (const float value : geometry.boundsOffset) out.f32(value);
-	out.f32(0.7f);
-	out.f32(0.7f);
-	out.varint(0);
-	out.varint(0);
-	out.varint(0);
-	out.varint(0);
+	out.f32(geometry.heightScale);
+	out.f32(geometry.widthScale);
+	const auto& info = geometry.extraInfo;
+	out.flag(info.is_object());
+	if (info.is_object()) {
+		out.str(textOf(info, "name"));
+		out.str(textOf(info, "tips"));
+		writeStrings(out, textList(member(info, "extra_animation_names")));
+		writeStrings(out, textList(member(info, "authors")));
+		out.str(textOf(info, "license"));
+		out.flag(flagOf(info, "free", false));
+	}
+	writePairs(out, geometry.variables);
+	writeStrings(out, geometry.initialize);
+	writeStrings(out, geometry.preAnimation);
 }
 
 void writeSubEntity(BufferWriter& out, const SubEntity& entity) {
@@ -213,21 +230,23 @@ void writePairs(BufferWriter& out, const std::vector<std::pair<std::string, std:
 
 void writeYsmJson(BufferWriter& out, const Model& model) {
 	out.str(model.folderHash);
-	out.varint(1);
-	out.str(model.name);
-	out.str(model.tips);
-	out.str(model.licenseType);
-	out.str(model.licenseDesc);
-	out.varint(model.authors.size());
-	for (const auto& author : model.authors) {
-		out.str(author.name);
-		out.str(author.role);
-		writePairs(out, author.contacts);
-		out.str(author.comment);
+	out.flag(model.hasMetadata);
+	if (model.hasMetadata) {
+		out.str(model.name);
+		out.str(model.tips);
+		out.str(model.licenseType);
+		out.str(model.licenseDesc);
+		out.varint(model.authors.size());
+		for (const auto& author : model.authors) {
+			out.str(author.name);
+			out.str(author.role);
+			writePairs(out, author.contacts);
+			out.str(author.comment);
+		}
+		writePairs(out, model.links);
 	}
-	writePairs(out, model.links);
-	out.f32(model.widthScale);
 	out.f32(model.heightScale);
+	out.f32(model.widthScale);
 	writePairs(out, model.extraAnimations);
 
 	out.varint(model.buttons.size());
@@ -268,8 +287,12 @@ void writeYsmJson(BufferWriter& out, const Model& model) {
 	out.str(model.guiBackground);
 
 	std::vector<const Image*> avatars;
+	std::unordered_set<std::string> names;
 	for (const auto& author : model.authors) {
-		if (author.avatar) avatars.push_back(&*author.avatar);
+		if (author.avatar && names.insert(author.name).second) avatars.push_back(&*author.avatar);
+	}
+	for (const auto& avatar : model.extraAvatars) {
+		if (names.insert(avatar.name).second) avatars.push_back(&avatar);
 	}
 	out.varint(avatars.size());
 	for (const auto* avatar : avatars) {
@@ -338,12 +361,12 @@ std::vector<uint8_t> serialize(const Model& model, const std::string& rand, uint
 	}
 	writeYsmJson(out, model);
 
-	out.varint(kFormat);
-	out.varint(1);
+	out.varint(model.originVersion);
+	out.flag(true);
 	out.str(rand);
 	out.varint(time);
-	out.str("");
-	out.varint(0);
+	out.str(textOf(model.exportInfo, "extra"));
+	out.str(model.orderInfo);
 	return std::move(out.data());
 }
 
@@ -364,8 +387,10 @@ std::vector<uint8_t> YSMWriterV3::write(const ProjectFiles& files) {
 	const uint64_t randValue = rng();
 	char randText[17];
 	std::snprintf(randText, sizeof(randText), "%016llx", static_cast<unsigned long long>(randValue));
-	const std::string rand(randText);
-	const uint64_t time = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+	const std::string rand = textOf(model.exportInfo, "random", randText);
+	const auto* timestamp = member(model.exportInfo, "timestamp");
+	const uint64_t time = timestamp && timestamp->is_number_unsigned() ? timestamp->get<uint64_t>() :
+		static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 
 	const std::vector<uint8_t> plain = serialize(model, rand, time);
 	const std::vector<uint8_t> compressed = CryptoUtils::CompressZstd(plain, 9);

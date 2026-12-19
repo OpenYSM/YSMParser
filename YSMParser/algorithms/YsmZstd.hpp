@@ -54,9 +54,7 @@ public:
             throw std::invalid_argument("Not a standard ZSTD Magic Number. May be skippable frame or unknown.");
         }
 
-        // 2. 擦除 Frame Header 中的 Checksum 标志位 (绕过 XXHash 魔改)
-        uint8_t fhd = data[4];
-        data[4] = fhd & 0xFB;
+        const uint8_t fhd = data[4];
 
         // 3. 计算 Frame Header 的长度，从而找到第一个 Block 的起点
         int frameHeaderSize = calculateFrameHeaderSize(fhd);
@@ -94,14 +92,16 @@ public:
 
             // 移动到下一个 block
             uint32_t blockDataSize = (blockTypeStd == STD_BT_RLE) ? 1 : cSize;
+            if (blockTypeStd == STD_BT_RESERVED || blockDataSize > data.size() - offset - 3)
+                throw std::invalid_argument("Invalid ZSTD block");
             offset += 3 + blockDataSize;
-
             if (lastBlock == 1) {
-                break; // 这是最后一个块，跳出
+                if (data.size() - offset != ((fhd & 4) ? 4u : 0u))
+                    throw std::invalid_argument("Invalid ZSTD frame length");
+                return data;
             }
         }
-
-        return data;
+        throw std::invalid_argument("Missing last ZSTD block");
     }
 
     /**

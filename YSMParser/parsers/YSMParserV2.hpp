@@ -3,7 +3,6 @@
 #include <utility>
 #include <vector>
 #include <string>
-#include <array>
 #include <map>
 
 class YSMParserV2 : public YSMParser {
@@ -19,6 +18,5 @@ private:
 	size_t m_size;
 	std::unique_ptr<char[]> m_buffer;
 	std::vector<uint8_t> m_decryptedData;
-	std::array<uint8_t, 16> m_key;
 	std::map<std::string, std::vector<uint8_t>> m_resources;
 };

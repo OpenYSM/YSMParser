@@ -1,8 +1,8 @@
 #include "YSMParserV1.hpp"
 #include <stdexcept>
-#include <md5.h>
+#include "../algorithms/Digest.hpp"
 #include <zlib.h>
-#include <base64.h>
+#include "exceptions/ParserException.hpp"
 #include <AES.h>
 #include <string.h>
 #include <cstdint>
@@ -16,27 +16,6 @@
 // ==========================================
 // 辅助函数：密码学与压缩操作
 // ==========================================
-
-// 计算 MD5
-static std::vector<uint8_t> calculateMD5(const std::vector<uint8_t>& data) {
-    std::vector<uint8_t> hash(16);
-    md5bin(data.data(), data.size(), hash.data());
-    return hash;
-}
-
-// 模拟 JS 中的 hashToLong (保留后 8 字节作为大端 64 位整型)
-static uint64_t hashToLong(const std::vector<uint8_t>& hash) {
-    uint64_t result = 0;
-    for (size_t i = 8; i < 16; ++i) {
-        result = (result << 8) | hash[i];
-    }
-    return result;
-}
-
-// Base64 解码
-static std::string base64Decode(const std::string& input) {
-    return base64_decode(input);
-}
 
 // AES-CBC 解密
 static std::vector<uint8_t> aesDecrypt(const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv, const std::vector<uint8_t>& data) {
@@ -121,37 +100,46 @@ void YSMParserV1::saveToDirectory(std::string output_directory)
 
 void YSMParserV1::parse() {
     using namespace MemoryUtils;
-    if (!m_buffer || m_size == 0) return;
+    if (!m_buffer || m_size < 24) throw ParserInvalidFileFormatException();
     char* ip = m_buffer.get();
-    size_t offset = 0;
-    // Skip Header [Magic, Version]
-    offset += 8;
-    
-	std::memcpy(m_key.data(), ip + offset, 16);
-    offset += 16;
-
+    if (std::memcmp(ip, "YSGP", 4) != 0 || MemoryUtils::readBE<uint32_t>(ip, 4) != 1)
+        throw ParserUnSupportVersionException();
+    const auto digest = Digest::md5(ip + 24, m_size - 24);
+    if (std::memcmp(ip + 8, digest.data(), digest.size()) != 0) throw ParserCorruptedDataException();
+    size_t offset = 24;
+    auto require = [&](size_t length) {
+        if (length > m_size - offset) throw ParserIndexOutOfBoundException();
+    };
+    m_resources.clear();
     while (offset < m_size)
     {
+        require(4);
         uint32_t strSize = readBE<uint32_t>(ip + offset, 0);
         offset += sizeof(uint32_t);
 
+        require(strSize);
         std::string fileName = readStr(ip, offset, strSize);
         offset += strSize;
 
+        require(20);
         uint32_t dataLen = readBE<uint32_t>(ip + offset, 0);
         offset += sizeof(uint32_t);
 
         std::vector<uint8_t> aesKey(m_buffer.get() + offset, ip + offset + 16);
         offset += 16;
 
+        require(16);
         std::vector<uint8_t> ivBytes(m_buffer.get() + offset, m_buffer.get() + offset + 16);
         offset += 16;
 
+        if (!dataLen || dataLen % 16) throw ParserInvalidFileFormatException();
+        require(dataLen);
         std::vector<uint8_t> encryptedData(m_buffer.get() + offset, m_buffer.get() + offset + dataLen);
         offset += dataLen;
 
         auto decrypted = aesDecrypt(aesKey, ivBytes, encryptedData);
         auto decompressed = zlibDecompress(decrypted);
-        m_resources.emplace(fileName, std::move(decompressed));
+        if (!m_resources.emplace(fileName, std::move(decompressed)).second)
+            throw std::runtime_error("Duplicate resource: " + fileName);
     }
 }

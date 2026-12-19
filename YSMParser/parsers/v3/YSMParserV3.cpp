@@ -2,6 +2,7 @@
 #include "../exceptions/ParserException.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cctype>
 #include <string>
 #include "../YSMParser.hpp"
 #include <city.h>
@@ -24,6 +25,7 @@
 #include <cmath>
 
 #include <fpng.h>
+#include "../../algorithms/ImageInfo.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
@@ -53,27 +55,11 @@ static void clean_json_floats(JsonType& j) {
 		}
 	}
 }
-/**
- * @brief 将 Windows 文件名中的非法字符替换为指定字符
- *
- * 非法字符包括: \ / : * ? " < > |
- */
-static std::string formatFixedTrimmed(float value) {
+static std::string timeKey(float value) {
+	if (value == 0) return "0.0";
 	char buffer[64];
-	const auto result = std::to_chars(buffer, buffer + sizeof(buffer), static_cast<double>(value), std::chars_format::fixed, 6);
-	std::string text(buffer, result.ptr);
-	while (!text.empty() && text.back() == '0') {
-		text.pop_back();
-	}
-	if (!text.empty() && text.back() == '.') {
-		text.push_back('0');
-	}
-	return text;
-}
-
-static std::string formatGeneral(float value) {
-	char buffer[64];
-	const auto result = std::to_chars(buffer, buffer + sizeof(buffer), static_cast<double>(value), std::chars_format::general, 6);
+	const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed);
+	if (result.ec != std::errc{}) throw std::runtime_error("Invalid time value");
 	return std::string(buffer, result.ptr);
 }
 
@@ -82,13 +68,8 @@ public:
 	using json = nlohmann::ordered_json;
 
 	void set(std::string key, json value) {
-		const auto [it, inserted] = m_index.try_emplace(key, m_items.size());
-		if (inserted) {
-			m_items.emplace_back(std::move(key), std::move(value));
-		}
-		else {
-			m_items[it->second].second = std::move(value);
-		}
+		if (!m_index.insert(key).second) throw std::runtime_error("Duplicate JSON key: " + key);
+		m_items.emplace_back(std::move(key), std::move(value));
 	}
 
 	bool empty() const { return m_items.empty(); }
@@ -107,7 +88,7 @@ public:
 
 private:
 	std::vector<std::pair<std::string, json>> m_items;
-	std::unordered_map<std::string, std::size_t> m_index;
+	std::unordered_set<std::string> m_index;
 };
 
 static nlohmann::ordered_json reservedObject(std::size_t capacity) {
@@ -122,7 +103,7 @@ static std::string sanitizeWindowsFilename(std::string filename, char replacemen
 
 	// 2. 遍历并替换非法字符
 	for (char& c : filename) {
-		if (invalidChars.find(c) != std::string::npos) {
+		if (static_cast<unsigned char>(c) < 32 || invalidChars.find(c) != std::string::npos) {
 			c = replacement;
 		}
 	}
@@ -134,29 +115,16 @@ static std::string sanitizeWindowsFilename(std::string filename, char replacemen
 	}
 
 	// 4. 如果文件名被删空了（例如原始输入是 "..."），给一个默认名
-	if (filename.empty()) {
-		return "unnamed_file";
-	}
-
+	if (filename.empty()) return "unnamed_file";
+	std::string base = filename.substr(0, filename.find("."));
+	for (auto& ch : base) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+	if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
+		(base.size() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && std::isdigit(static_cast<unsigned char>(base[3]))))
+		return "_" + filename;
 	return filename;
 }
 
 namespace Images {
-	// 1=BMP, 2=PNG, 3=JPEG, 4=WEBP, 5=AVIF
-	inline bool isKnownImageFormat(uint32_t formatCode) {
-		return formatCode >= 1 && formatCode <= 5;
-	}
-
-	// 统一的图像元数据异常校验与输出函数
-	inline static void validateImageMetadata(const std::string& name, size_t offset, uint32_t imageFormat, uint32_t frameCount) {
-		if (!isKnownImageFormat(imageFormat) || frameCount == 0) {
-			char message[512];
-			snprintf(message, sizeof(message), "Unexpected image metadata for '%s' at 0x%08zX: format=%u, frame_count=%u",
-				name.c_str(), offset, imageFormat, frameCount);
-			ParserLog::warn(message);
-		}
-	}
-
 	inline static std::string indent_multiline(std::string text, const std::string& indent) {
 		std::string result;
 		result.reserve(text.size() + indent.size() * 4);
@@ -183,97 +151,26 @@ std::vector<uint8_t> YSMParserV3::getDecryptedData()
 	return m_decompressed;
 }
 
-[[nodiscard]] static std::vector<uint8_t> encodeRgbaToPngMemory(const std::vector<uint8_t>& rgbaData, int w, int h) {
-	if (rgbaData.size() != static_cast<size_t>(w * h * 4)) return {};
-
-	std::vector<uint8_t> pngBytes;
-
-	if (!fpng::fpng_encode_image_to_memory(rgbaData.data(), w, h, 4, pngBytes)) {
-		throw ParserUnknownField();
-	}
-
-	return pngBytes;
-}
-
-inline std::string GetAnimationModelName(uint32_t modelId, bool isNewVersion) {
-	static const char* const kModelNamesNew[] = {
-		"unknown",            // 0
-		"main",               // 1
-		"arm",                // 2
-		"extra",              // 3
-		"tac",                // 4
-		"arrow",              // 5
-		"carryon",            // 6
-		"parcool",            // 7
-		"swem",               // 8
-		"slashblade",         // 9
-		"tlm",                // 10
-		"fp.arm",             // 11
-		"immersive_melodies", // 12
-		"iss"                 // 13
-	};
-
-	static const char* const kModelNamesOld[] = {
-		"unknown",            // 0
-		"main",               // 1
-		"arm",                // 2
-		"extra",              // 3
-		"tac",                // 4
-		"arrow",              // 5
-		"carryon",            // 6
-		"parcool",            // 7
-		"swem",               // 8
-		"slashblade",         // 9
-		"tlm",                // 10
-		"fp_arm",             // 11
-		"immersive_melodies", // 12
-		"irons_spell_books"   // 13
-	};
-
-	constexpr uint32_t kKnownModelCount = sizeof(kModelNamesNew) / sizeof(kModelNamesNew[0]);
-
-	if (modelId > 0 && modelId < kKnownModelCount) {
-		return isNewVersion ? kModelNamesNew[modelId] : kModelNamesOld[modelId];
-	}
-
-	return "unk_" + std::to_string(modelId);
-}
-
-
-static int extractFormatFromHeader(const std::string& headerData) {
-	size_t pos = headerData.find("<format>");
-	if (pos == std::string::npos) throw std::runtime_error("no <format> label");
-	pos += 8;
-	while (pos < headerData.size() && (headerData[pos] == ' ' || headerData[pos] == '\t'))
-		pos++;
-	size_t end = pos;
-	while (end < headerData.size() && headerData[end] >= '0' && headerData[end] <= '9')
-		end++;
-	if (end == pos) throw std::runtime_error("failed to parse <format>");
-	return std::stoi(headerData.substr(pos, end - pos));
-}
-
 // 数据结构
 // 差值模式映射
 enum class LerpMode : uint8_t {
-	LINEAR = 0,
-	STEP = 1,
+	NONE = 0,
+	LINEAR = 1,
 	CATMULLROM = 2
 };
 
 enum class LoopMode : uint8_t {
-	ONCE = 0,
 	LOOP = 1,
-	UNK2 = 2,
+	ONCE = 2,
 	HOLD_ON_LAST_FRAME = 3,
 };
 
 static const char* lerp_mode_to_string(LerpMode mode) {
 	switch (mode) {
+	case LerpMode::NONE:
+		return "none";
 	case LerpMode::LINEAR:
 		return "linear";
-	case LerpMode::STEP:
-		return "step";
 	case LerpMode::CATMULLROM:
 		return "catmullrom";
 	default:
@@ -288,20 +185,6 @@ struct MolangPair {
 	std::array<MolangValue, 3> m;
 };
 
-static std::ostream& operator<<(std::ostream& os, const MolangPair& pair) {
-	os << "[";
-	for (size_t i = 0; i < 3; ++i) {
-		// std::visit 会根据 variant 的当前类型调用对应的操作
-		std::visit([&os](auto&& arg) {
-			os << arg;
-			}, pair.m[i]);
-
-		if (i < 2) os << ", ";
-	}
-	os << "]";
-	return os;
-}
-
 struct TimeLine {
 	std::vector<std::pair<float, std::vector<std::string>>> times;
 };
@@ -312,102 +195,47 @@ struct Effects {
 };
 
 
-// Rotation -> Position -> Scale
-struct Bone {
-	std::string name;
-	std::optional<MolangPair> rotation;
-	std::optional<MolangPair> position;
-	std::optional<MolangPair> scale;
-};
-
 struct Keyframe {
 	MolangPair post;
 	std::optional<MolangPair> pre;
-	LerpMode lerp_mode = LerpMode::LINEAR;
+	LerpMode lerp_mode = LerpMode::NONE;
 };
 
 struct BonesKeyFrame {
 	std::vector<std::pair<float, Keyframe>> bone;
 };
 
-// 动画剪辑
-struct AnimationClip {
-	std::string name;
-	float animation_length; // 80.0f 或 +INF
-	std::vector<Bone> bones;
-};
-
-
 static std::optional<BonesKeyFrame> parseChannel(BufferReader& reader) {
-	uint32_t molangs = reader.readVarint();
-
-	if (molangs == 0x00) {
-		return std::nullopt; // 占位符，说明该通道不存在
+	const auto count = reader.readCount(12);
+	if (!count) return std::nullopt;
+	auto vector = [&] {
+		MolangPair values;
+		for (auto& value : values.m) {
+			switch (reader.readU32(2)) {
+			case 1: value = reader.readFloat(); break;
+			case 2: value = reader.readString(); break;
+			default: throw ParserUnknownField();
+			}
+		}
+		return values;
+	};
+	BonesKeyFrame result;
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto time = reader.readFloat() / 20;
+		Keyframe frame;
+		frame.lerp_mode = static_cast<LerpMode>(reader.readU32(2));
+		auto first = vector();
+		if (reader.readBool()) {
+			frame.pre = std::move(first);
+			frame.post = vector();
+		} else frame.post = std::move(first);
+		result.bone.emplace_back(time, std::move(frame));
 	}
-
-	BonesKeyFrame kf;
-	kf.bone.assign(molangs, { 0, {} });
-	for (uint32_t i = 0; i < molangs; i++)
-	{
-		float time = reader.readFloat() / 20;
-		kf.bone[i].second.lerp_mode = static_cast<LerpMode>(reader.readVarint());
-		kf.bone[i].first = time;
-
-		// 先读取第一组数据
-		MolangPair first_data;
-		for (int j = 0; j < 3; j++)
-		{
-			uint8_t type = reader.readByte();
-			if (type == 0x01) {
-				first_data.m[j] = reader.readFloat();
-			}
-			else if (type == 0x02) {
-				first_data.m[j] = reader.readString();
-			}
-			else {
-				ParserLog::tracef("ERROR AT 0x%02zX\n", reader.offset);
-				throw std::runtime_error("Unknown keyframe type: " + std::to_string(type));
-			}
-		}
-
-		size_t hasPre = reader.readVarint();
-		if (hasPre >= 2) throw ParserUnknownField(); // 目前只见过 0 和 1 两种情况，其他值不合理
-
-		if (hasPre)
-		{
-			// 如果还有额外数据（pre），读取第二组数据
-			MolangPair second_data;
-			for (int j = 0; j < 3; j++)
-			{
-				uint8_t type = reader.readByte();
-				if (type == 0x01) {
-					second_data.m[j] = reader.readFloat();
-				}
-				else if (type == 0x02) {
-					second_data.m[j] = reader.readString(); // 此处修复了原代码少处理 String 模式的隐患
-				}
-				else {
-					throw std::runtime_error("Unknown keyframe type: " + std::to_string(type));
-				}
-			}
-
-			// 在这里进行反转，将先读的设为 pre，后读的设为 post
-			kf.bone[i].second.pre = first_data;
-			kf.bone[i].second.post = second_data;
-		}
-		else
-		{
-			// 如果没有额外数据，第一组数据即为 post
-			kf.bone[i].second.post = first_data;
-		}
-	}
-
-	return kf;
+	return result;
 }
 
-
 static std::optional<Effects> parseEffect(BufferReader& reader) {
-	uint32_t header = reader.readVarint();
+	uint32_t header = reader.readCount(5);
 
 	if (header == 0x00) {
 		return std::nullopt;
@@ -427,7 +255,7 @@ static std::optional<Effects> parseEffect(BufferReader& reader) {
 
 
 static std::optional<TimeLine> parseTimeLine(BufferReader& reader) {
-	uint32_t header = reader.readVarint();
+	uint32_t header = reader.readCount(5);
 
 	if (header == 0x00) {
 		return std::nullopt;
@@ -437,7 +265,7 @@ static std::optional<TimeLine> parseTimeLine(BufferReader& reader) {
 	timeline.times.assign(header, { 0, {} });
 	for (uint32_t i = 0; i < header; i++)
 	{
-		uint32_t tl_inside = reader.readVarint();
+		uint32_t tl_inside = reader.readCount();
 		timeline.times[i].second.assign(tl_inside, "");
 		for (uint32_t j = 0; j < tl_inside; j++)
 		{
@@ -536,7 +364,7 @@ static float clean_val(float v) {
 	return std::round(v * 10000.0f) / 10000.0f;
 }
 
-BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, float original_inflate, int texture_width, int texture_height) {
+BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, float original_inflate, float texture_width, float texture_height) {
 	std::vector<Vector3D> unique_pts;
 	unique_pts.reserve(faces_data.size() * 4);
 
@@ -625,6 +453,7 @@ BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, floa
 		raw_axes = { {1,0,0}, {0,1,0}, {0,0,1} };
 	}
 
+	if (raw_axes.size() != 3 || unique_pts.empty()) throw std::runtime_error("Degenerate cube");
 	float best_score = -std::numeric_limits<float>::infinity();
 	Matrix3x3 best_rot_matrix;
 	Vector3D best_euler = { 0,0,0 };
@@ -688,6 +517,7 @@ BlockbenchCube restore_blockbench_cube(const std::vector<Face>& faces_data, floa
 		}
 	}
 
+	if (!std::isfinite(best_score)) throw std::runtime_error("Cannot infer cube axes");
 	Vector3D local_min = { 1e9f, 1e9f, 1e9f };
 	Vector3D local_max = { -1e9f, -1e9f, -1e9f };
 
@@ -818,7 +648,7 @@ struct ParsedBone {
 	std::string parent;
 	std::vector<ParsedCube> cubes;
 	std::string name;
-	bool dontRender = false;
+	bool neverRender = false;
 	bool hidden = false;
 	bool cubesHidden = false;
 	bool hideChildren = false;
@@ -837,11 +667,10 @@ struct ParsedDescription {
 };
 
 struct ParsedModel {
-	std::string sha256;
 	ParsedDescription description;
 	std::vector<ParsedBone> bones;
-	float scaleX;
-	float scaleY;
+	float heightScale;
+	float widthScale;
 	std::vector<std::pair<std::string, std::string>> scriptVariables;
 	std::vector<std::string> scriptInitialize;
 	std::vector<std::string> scriptPreAnimation;
@@ -865,11 +694,7 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 {
 	ParsedModel model;
 
-	// Parse main.json
-	if (m_format > 15) {
-		model.sha256 = reader.readString();
-	}
-	uint32_t sizeOfBones = reader.readVarint();
+	const auto sizeOfBones = reader.readU32(65536);
 
 	for (uint32_t i = 0; i < sizeOfBones; i++)
 	{
@@ -877,12 +702,12 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		bone.parent = reader.readString();
 		ParserLog::trace_stream() << "====\nparent: " << bone.parent << std::endl;
 		//ParserLog::tracef("read bone: 0x%08zX\n", reader.offset);
-		uint32_t cubesSize = reader.readVarint();
+		uint32_t cubesSize = reader.readCount();
 
 		for (uint32_t j = 0; j < cubesSize; j++)
 		{
 			ParsedCube cube;
-			uint32_t uvSize = reader.readVarint();
+			const auto uvSize = m_format == 5 ? 1u : reader.readU32(6);
 			for (uint32_t k = 0; k < uvSize; k++)
 			{
 				Face face{};
@@ -896,24 +721,10 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 				cube.faces.push_back(face);
 			}
 
-			bone.cubes.push_back(cube);
-			if (false) {
-				for (size_t idx = 0; idx < cube.faces.size(); ++idx) {
-					const Face& face = cube.faces[idx];
-					ParserLog::tracef("Face %zu: normal=(%f, %f, %f)\n", idx,
-						face.normal.x, face.normal.y, face.normal.z);
-					for (int v = 0; v < 4; ++v) {
-						ParserLog::tracef("  vertex[%d]: pos=(%f, %f, %f), uv=(%f, %f)\n", v,
-							face.vertices[v].vec.x, face.vertices[v].vec.y, face.vertices[v].vec.z,
-							face.vertices[v].u, face.vertices[v].v);
-					}
-				}
+			if (m_format != 5) {
+				for (auto& flag : cube.zeroSize) flag = reader.readBool();
 			}
-			//ParserLog::tracef("read bone: 0x%08zX\n", reader.offset);
-			for (auto& zeroSize : cube.zeroSize) {
-				zeroSize = reader.readVarint() != 0;
-			}
-
+			bone.cubes.push_back(std::move(cube));
 		}
 
 		bone.name = reader.readString();
@@ -921,11 +732,11 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 
 		ParserLog::tracef("bone offset++ : 0x%08zX\n", reader.offset);
 
-		bone.dontRender = reader.readVarint() != 0;
-		bone.hidden = reader.readVarint() != 0;
-		bone.cubesHidden = reader.readVarint() != 0;
-		bone.hideChildren = reader.readVarint() != 0;
-		bone.reset = reader.readVarint() != 0;
+		bone.neverRender = reader.readBool();
+		bone.hidden = reader.readBool();
+		bone.cubesHidden = reader.readBool();
+		bone.hideChildren = reader.readBool();
+		bone.reset = reader.readBool();
 
 		// pivot: X轴反转，Y Z未反转
 		bone.pivot.x = reader.readFloat();
@@ -941,7 +752,7 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 			<< " ,rotationY:" << bone.rotation.y * (180.0 / M_PI)
 			<< " ,rotationZ:" << bone.rotation.z * (180.0 / M_PI) << std::endl;
 
-		model.bones.push_back(bone);
+		model.bones.push_back(std::move(bone));
 
 	}
 
@@ -951,45 +762,51 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 	model.description.visible_bounds_height = reader.readFloat();
 	model.description.visible_bounds_width = reader.readFloat();
 
-	float visible_bounds_offset_size = static_cast<float>(reader.readVarint());
+	const auto visible_bounds_offset_size = reader.readCount(4);
 	for (uint32_t i = 0; i < visible_bounds_offset_size; i++)
 	{
 		model.description.visible_bounds_offset.push_back(reader.readFloat());
 	}
 
-	model.scaleX = reader.readFloat(); // 0.7
-	model.scaleY = reader.readFloat(); // 0.7
-	//if (m_format >= 4) // 这里应该是三个00
-	//{
-	//	model.unk3 = reader.readFloat(); // 0.0
-	//}
-	uint32_t hasInfoJson = reader.readVarint();
-	if (hasInfoJson > 0) {
-		ParseLegacyYSMInfo(reader);
+	model.heightScale = reader.readFloat();
+	model.widthScale = reader.readFloat();
+	Json extraInfo;
+	if (reader.readBool()) {
+		extraInfo = ParseLegacyYSMInfo(reader);
+		if (m_project.legacyInfo.is_null()) m_project.legacyInfo = extraInfo;
 	}
 
-	uint32_t scriptVariables = reader.readVarint();
+	uint32_t scriptVariables = reader.readCount();
 	for (uint32_t i = 0; i < scriptVariables; i++) {
-		model.scriptVariables.emplace_back(reader.readString(), reader.readString());
+		auto key = reader.readString();
+		model.scriptVariables.emplace_back(std::move(key), reader.readString());
 	}
-	uint32_t scriptInitialize = reader.readVarint();
+	uint32_t scriptInitialize = reader.readCount();
 	for (uint32_t i = 0; i < scriptInitialize; i++) {
 		model.scriptInitialize.push_back(reader.readString());
 	}
-	uint32_t scriptPreAnimation = reader.readVarint();
+	uint32_t scriptPreAnimation = reader.readCount();
 	for (uint32_t i = 0; i < scriptPreAnimation; i++) {
 		model.scriptPreAnimation.push_back(reader.readString());
 	}
+	using json = nlohmann::ordered_json;
+	json out_geom = json::object();
+	if (m_format == 5) out_geom["v5_global_cube_count"] = reader.readU32();
+	json description = json::object();
+	if (!extraInfo.is_null()) description["ysm_extra_info"] = std::move(extraInfo);
 	if (!model.scriptVariables.empty() || !model.scriptInitialize.empty() || !model.scriptPreAnimation.empty()) {
-		ParserLog::warn("Geometry scripts of '" + model.description.identifier + "' are not exported");
+		auto& scripts = out_geom["scripts"];
+		for (const auto& [key, value] : model.scriptVariables) {
+			auto& variables = scripts["variables"];
+			if (variables.contains(key)) throw std::runtime_error("Duplicate script variable");
+			variables[key] = value;
+		}
+		if (!model.scriptInitialize.empty()) scripts["initialize"] = model.scriptInitialize;
+		if (!model.scriptPreAnimation.empty()) scripts["pre_animation"] = model.scriptPreAnimation;
 	}
 
-
-	using json = nlohmann::ordered_json;
-
-	json out_geom = json::object();
-
-	json description = json::object();
+	if (model.heightScale != 0.7f) description["height_scale"] = clean_number(model.heightScale);
+	if (model.widthScale != 0.7f) description["width_scale"] = clean_number(model.widthScale);
 	description["identifier"] = model.description.identifier;
 	description["texture_width"] = clean_number(model.description.texture_width);
 	description["texture_height"] = clean_number(model.description.texture_height);
@@ -1010,6 +827,11 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		b_json["name"] = parsedBone.name;
 		b_json["pivot"] = { clean_number(-parsedBone.pivot.x), clean_number(parsedBone.pivot.y), clean_number(parsedBone.pivot.z) };
 
+		if (parsedBone.neverRender) b_json["neverRender"] = true;
+		if (parsedBone.hidden) b_json["hidden"] = true;
+		if (parsedBone.cubesHidden) b_json["cubes_hidden"] = true;
+		if (parsedBone.hideChildren) b_json["hide_children"] = true;
+		if (parsedBone.reset) b_json["reset"] = true;
 		if (!parsedBone.parent.empty()) {
 			b_json["parent"] = parsedBone.parent;
 		}
@@ -1022,8 +844,10 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 		json cubes_arr = json::array();
 		for (const auto& parsedCube : parsedBone.cubes) {
 			try {
-				BlockbenchCube bbCube = restore_blockbench_cube(parsedCube.faces, 0.0f, static_cast<int>(model.description.texture_width), static_cast<int>(model.description.texture_height));
+				BlockbenchCube bbCube = restore_blockbench_cube(parsedCube.faces, 0.0f, model.description.texture_width, model.description.texture_height);
 				json c_json = reservedObject(5);
+				if (parsedCube.zeroSize[0] || parsedCube.zeroSize[1] || parsedCube.zeroSize[2])
+					c_json["zero_size"] = { parsedCube.zeroSize[0], parsedCube.zeroSize[1], parsedCube.zeroSize[2] };
 				c_json["origin"] = clean_vector(bbCube.origin);
 				c_json["size"] = clean_vector(bbCube.size);
 				c_json["pivot"] = clean_vector(bbCube.pivot);
@@ -1039,8 +863,8 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 				c_json["uv"] = std::move(uv_json);
 				cubes_arr.push_back(std::move(c_json));
 			}
-			catch (...) {
-				// TODO:
+			catch (const std::runtime_error& e) {
+				ParserLog::warn("Cube in bone " + parsedBone.name + ": " + e.what());
 			}
 		}
 
@@ -1076,495 +900,26 @@ std::vector<uint8_t> YSMParserV3::ParseModels(BufferReader& reader)
 }
 
 
-void YSMParserV3::ParseYSMJson(BufferReader& reader)
-{
-	using json = nlohmann::ordered_json;
-	std::string sha256 = reader.readString();
-
-	json root = json::object();
-
-	m_metadata = json::object();
-	json properties = json::object();
-
-	root["spec"] = 2; // version?
-
-	uint32_t isNewVerionYSM = reader.readVarint();
-	ParserLog::tracef("TEST1 0x%08zX\n", reader.offset);
-	if (!isNewVerionYSM) {
-		return;
-	}
-
-	if (m_format <= 15) {
-		ParserLog::tracef("NUM=%llu\n", reader.readVarint());
-	}
-
-	m_metadata["name"] = reader.readString();
-
-	ParserLog::tracef("TEST2 0x%08zX\n", reader.offset);
-	m_metadata["tips"] = reader.readString();
-	ParserLog::tracef("TEST3 0x%08zX\n", reader.offset);
-	m_metadata["license"] = json::object();
-	m_metadata["license"]["type"] = reader.readString();
-	m_metadata["license"]["desc"] = reader.readString();
-	ParserLog::tracef("TEST4 0x%08zX\n", reader.offset);
-	uint32_t authorsCount = reader.readVarint();
-	if (authorsCount > 0) {
-		json authorsArr = json::array();
-		for (uint32_t j = 0; j < authorsCount; j++) {
-			json authorObj = json::object();
-			std::string authorName = reader.readString();
-			authorObj["name"] = authorName;
-			authorObj["role"] = reader.readString();
-
-			uint32_t authorContact = reader.readVarint();
-			if (authorContact > 0) {
-				json contactsObj = json::object();
-				for (uint32_t k = 0; k < authorContact; k++) {
-					std::string contactName = reader.readString();
-					std::string contactSite = reader.readString();
-					contactsObj[contactName] = contactSite;
-				}
-				authorObj["contact"] = contactsObj;
-			}
-
-			authorObj["comment"] = reader.readString();
-			authorObj["avatar"] = "avatar/" + sanitizeWindowsFilename(authorName + ".png");
-			authorsArr.push_back(authorObj);
-		}
-		m_metadata["authors"] = authorsArr;
-	}
-
-	// 解析 links
-	uint32_t linksCount = reader.readVarint();
-	if (linksCount > 0) {
-		json linksObj = json::object();
-		for (uint32_t j = 0; j < linksCount; j++) {
-			std::string linkName = reader.readString();
-			std::string linkSite = reader.readString();
-			linksObj[linkName] = linkSite;
-		}
-		m_metadata["link"] = linksObj;
-	}
-
-	// 解析 properties 缩放参数
-	properties["width_scale"] = reader.readFloat();
-	properties["height_scale"] = reader.readFloat();
-
-	// 解析 properties.extra_animation
-	uint32_t extra_animations = reader.readVarint();
-	if (extra_animations > 0) {
-		json extraAnimObj = json::object();
-		for (uint32_t j = 0; j < extra_animations; j++) {
-			std::string extraName = reader.readString();
-			std::string extraValue = reader.readString();
-			extraAnimObj[extraName] = extraValue;
-			ParserLog::tracef("pushing %s -> %s\n", extraName.c_str(), extraValue.c_str());
-		}
-		properties["extra_animation"] = extraAnimObj;
-	}
-
-	if (m_format > 9) {
-		ParserLog::tracef("extra_animation_buttons 0x%08zX\n", reader.offset);
-
-		// 解析 properties.extra_animation_buttons
-		uint32_t extra_animation_buttons = reader.readVarint();
-		if (extra_animation_buttons > 0) {
-			json buttonsArr = json::array();
-			for (uint32_t j = 0; j < extra_animation_buttons; j++) {
-				json buttonObj = json::object();
-				std::string id = reader.readString();
-				ParserLog::trace_stream() << "[properties.extra_animation_buttons.id]" << id << std::endl;
-				buttonObj["id"] = id;
-				buttonObj["name"] = reader.readString();
-
-				if (std::string sound = reader.readString(); !sound.empty()) {
-					buttonObj["sound"] = std::move(sound);
-				}
-
-				uint32_t config_forms = reader.readVarint();
-				if (config_forms > 0) {
-					json configArr = json::array();
-					for (uint32_t k = 0; k < config_forms; k++) {
-						json formObj = json::object();
-						std::string type = reader.readString();
-						formObj["type"] = type;
-						formObj["title"] = reader.readString();
-						formObj["description"] = reader.readString();
-						formObj["value"] = reader.readString();
-
-						float step = reader.readFloat();
-						float _min = reader.readFloat();
-						float _max = reader.readFloat();
-
-						// 只有 type 为 range 时，才把 step, min, max 写入 JSON
-						if (type == "range") {
-							formObj["step"] = step;
-							formObj["min"] = _min;
-							formObj["max"] = _max;
-						}
-
-						uint32_t labelsSize = reader.readVarint();
-						if (labelsSize > 0) {
-							json labelsObj = json::object();
-							for (uint32_t l = 0; l < labelsSize; l++) {
-								std::string labelName = reader.readString();
-								std::string labelMolang = reader.readString();
-								labelsObj[labelName] = labelMolang;
-							}
-							formObj["labels"] = labelsObj;
-						}
-						configArr.push_back(formObj);
-					}
-					buttonObj["config_forms"] = configArr;
-				}
-				buttonsArr.push_back(buttonObj);
-			}
-			properties["extra_animation_buttons"] = buttonsArr;
-		}
-
-		uint32_t cnt = reader.readVarint();
-		json extraAnimationClassify = json::array();
-		for (uint32_t i = 0; i < cnt; i++)
-		{
-			json sigObj = json::object();
-			std::string id = reader.readString();
-			sigObj["id"] = id;
-			uint32_t extras = reader.readVarint();
-			json labelsObj = json::object();
-			for (uint32_t j = 0; j < extras; j++)
-			{
-				std::string ext_key = reader.readString();
-				std::string ext_v = reader.readString();
-				labelsObj[ext_key] = ext_v;
-			}
-			sigObj["extra_animation"] = labelsObj;
-			extraAnimationClassify.push_back(sigObj);
-		}
-		properties["extra_animation_classify"] = extraAnimationClassify;
-	}
-
-
-	if (auto val = reader.readString(); !val.empty()) {
-		properties["default_texture"] = std::move(val);
-	}
-
-	if (auto val = reader.readString(); !val.empty()) {
-		properties["preview_animation"] = std::move(val);
-	}
-
-	// bool
-	properties["free"] = (bool)reader.readVarint();
-
-	if (m_format > 4) {
-		properties["render_layers_first"] = (bool)reader.readVarint();
-	}
-
-	if (m_format >= 15) {
-		properties["all_cutout"] = (bool)reader.readVarint();
-		properties["disable_preview_rotation"] = (bool)reader.readVarint();
-	}
-
-
-	// https://github.com/YesSteveModel/YSM-Wiki-Issues/blob/cb7015badedcab90683d6a266150595155ae8fad/docs/notes/wiki/%E6%A8%A1%E5%9E%8B%E5%8C%85%E5%88%B6%E4%BD%9C/%E9%A1%B9%E7%9B%AE%E7%BB%93%E6%9E%84.md?plain=1#L354
-	// https://github.com/YesSteveModel/YSM-Wiki-Issues/blob/cb7015badedcab90683d6a266150595155ae8fad/docs/notes/wiki/%E6%A8%A1%E5%9E%8B%E5%8C%85%E5%88%B6%E4%BD%9C/%E5%89%8D%E6%99%AF%E5%9B%BE%E4%B8%8E%E8%83%8C%E6%99%AF%E5%9B%BE.md?plain=1#L17
-	std::string gui_foreground;
-	std::string gui_background;
-
-	// 15 2.3.1
-	// 26 2.5.0
-	if (m_format > 15) {
-		ParserLog::tracef("gui_no_lighting 0x%08zX\n", reader.offset);
-		properties["gui_no_lighting"] = (bool)reader.readVarint();
-
-		if (m_format >= 32) {
-			properties["merge_multiline_expr"] = (bool)reader.readVarint();
-		}
-
-		gui_foreground = reader.readString();
-		if (!gui_foreground.empty()) {
-			properties["gui_foreground"] = gui_foreground;
-		}
-
-		gui_background = reader.readString();
-		if (!gui_background.empty()) {
-			properties["gui_background"] = gui_background;
-		}
-		ParserLog::tracef("gui_background end 0x%08zX\n", reader.offset);
-		// 解析 Avatars
-
-		uint32_t avatars = reader.readVarint();
-		if (avatars > 0) {
-			json avatarsMeta = json::array();
-			for (uint32_t j = 0; j < avatars; j++) {
-				json avatarInfo = json::object();
-				std::string avatarName = reader.readString();
-				avatarInfo["name"] = avatarName;
-
-				std::vector<uint8_t> data(reader.readByteSequence());
-				m_avatarFiles.push_back({ avatarName,  data });
-
-				avatarInfo["width"] = reader.readVarint();
-				avatarInfo["height"] = reader.readVarint();
-
-				uint32_t image_format = reader.readVarint();
-				uint32_t frame_count = reader.readVarint();
-				Images::validateImageMetadata(avatarName, reader.offset, image_format, frame_count);
-
-				avatarsMeta.push_back(avatarInfo);
-			}
-		}
-	}
-
-	// 拼装最终结构
-	root["metadata"] = m_metadata;
-	root["properties"] = properties;
-
-	root["files"] = buildFilesFromParsedData();
-
-	clean_json_floats(root);
-
-	std::string result;
-	if (this->isFormatJson())
-	{
-		result = root.dump(4, ' ', false, json::error_handler_t::replace);
-	}
-	else
-	{
-		result = root.dump(-1, ' ', false, json::error_handler_t::replace);
-	}
-
-	std::vector<uint8_t> data(result.begin(), result.end());
-	m_ysmJsonFile = data;
-	if (m_format <= 15) return;
-
-
-	if (reader.offset < reader.size) {
-		uint32_t bgCount = reader.readVarint();
-		for (uint32_t i = 0; i < bgCount; i++) {
-			std::string name = reader.readString();
-			ParserLog::tracef("Reading background Image: %s\n", name.c_str());
-
-			std::vector<uint8_t> fileData = reader.readByteSequence();
-
-			std::string relativePath;
-			if (name == "gui_foreground" && !gui_foreground.empty()) {
-				relativePath = gui_foreground;
-			}
-			else if (name == "gui_background" && !gui_background.empty()) {
-				relativePath = gui_background;
-			}
-			else {
-				relativePath = "background/" + sanitizeWindowsFilename(name + ".png");
-			}
-
-			m_backgroundFiles.push_back({ relativePath, fileData });
-
-			ParserLog::tracef("Finish background at: 0x%08zX\n", reader.offset);
-			uint32_t width = reader.readVarint();
-			uint32_t height = reader.readVarint();
-			(void)width;
-			(void)height;
-			uint32_t image_format = reader.readVarint();
-			uint32_t frame_count = reader.readVarint();
-			Images::validateImageMetadata(name, reader.offset, image_format, frame_count);
-		}
-	}
-}
-
-nlohmann::ordered_json YSMParserV3::buildFilesFromParsedData() {
-	using json = nlohmann::ordered_json;
-	json files = json::object();
-
-	std::set<std::string> subEntityModels;
-	for (const auto& [name, data] : m_modelFiles) {
-		if (name != "main" && name != "arm") {
-			subEntityModels.insert(name);
-		}
-	}
-
-	static const std::unordered_map<std::string, std::string> knownSubModels = {
-		{"arrow", "projectiles"},
-		{"trident", "projectiles"},
-		{"horse", "vehicles"},
-		{"minecart", "vehicles"},
-		{"boat", "vehicles"},
-	};
-
-	auto getCategory = [&](const std::string& modelName) -> std::string {
-		auto it = m_subEntityCategories.find(modelName);
-		if (it != m_subEntityCategories.end()) {
-			if (it->second == "vehicle") return "vehicles";
-			if (it->second == "SubEntity") {
-				auto k = knownSubModels.find(modelName);
-				if (k != knownSubModels.end()) return k->second;
-			}
-			return it->second;
-		}
-		auto k = knownSubModels.find(modelName);
-		if (k != knownSubModels.end()) return k->second;
-		return "sub_entities";
-		};
-
-	auto normalizeAnimKey = [](const std::string& name) -> std::string {
-		if (name == "fp.arm" || name == "fp_arm") return "fp_arm";
-		if (name == "iss" || name == "irons_spell_books") return "irons_spell_books";
-		return name;
-		};
-
-	auto animPathComponent = [](const std::string& key) -> std::string {
-		if (key == "fp_arm") return "fp.arm";
-		if (key == "irons_spell_books") return "iss";
-		return key;
-		};
-
-	// --- Player section ---
-	json player = json::object();
-
-	json playerModels = json::object();
-	for (const auto& [name, data] : m_modelFiles) {
-		if (name == "main") playerModels["main"] = "models/main.json";
-		else if (name == "arm") playerModels["arm"] = "models/arm.json";
-	}
-	if (!playerModels.empty()) player["model"] = playerModels;
-
-	json playerAnims = json::object();
-	for (const auto& [name, data] : m_animationFiles) {
-		if (name.find('/') != std::string::npos) continue;
-		if (subEntityModels.count(name)) continue;
-		std::string key = normalizeAnimKey(name);
-		playerAnims[key] = "animations/" + sanitizeWindowsFilename(animPathComponent(key) + ".animation.json");
-	}
-	if (!playerAnims.empty()) player["animation"] = playerAnims;
-
-	json ac1 = json::array();
-	for (const auto& [name, data] : m_animControllerFiles) {
-		if (name.find('/') != std::string::npos) continue;
-		if (subEntityModels.count(name)) continue;
-		std::string key = normalizeAnimKey(name);
-		ac1.push_back("controller/" + sanitizeWindowsFilename(name + ".json"));
-	}
-	player["animation_controllers"] = ac1;
-
-	json playerTex = json::array();
-	for (const auto& [name, data] : m_textureFiles) {
-		bool isSub = false;
-		for (const auto& sn : subEntityModels) {
-			if (name == sn || name.starts_with(sn + "_")) { isSub = true; break; }
-		}
-		if (isSub) continue;
-		json texObj = json::object();
-		texObj["uv"] = "textures/" + sanitizeWindowsFilename(name + ".png");
-
-		std::string expectedNormal = name + "_normal";
-		std::string expectedSpecular = name + "_specular";
-
-		for (const auto& spImg : m_specialImageFiles) {
-			if (spImg.first == expectedNormal) {
-				texObj["normal"] = "textures/" + sanitizeWindowsFilename(expectedNormal + ".png");
-			}
-			else if (spImg.first == expectedSpecular) {
-				texObj["specular"] = "textures/" + sanitizeWindowsFilename(expectedSpecular + ".png");
-			}
-		}
-
-		playerTex.push_back(texObj);
-	}
-	if (!playerTex.empty()) player["texture"] = playerTex;
-
-	files["player"] = player;
-
-	// --- Sub-entity sections ---
-	std::map<std::string, std::vector<std::string>> catModels;
-	for (const auto& mn : subEntityModels) {
-		catModels[getCategory(mn)].push_back(mn);
-	}
-
-	for (const auto& [cat, models] : catModels) {
-		json section = json::object();
-		for (const auto& mn : models) {
-			json entry = json::object();
-
-			entry["model"] = "models/" + sanitizeWindowsFilename(mn + ".json");
-
-			for (const auto& [animName, animData] : m_animationFiles) {
-				bool match = false;
-				std::string animPath;
-				if (animName.find('/') != std::string::npos) {
-					auto sp = animName.find('/');
-					if (animName.substr(sp + 1) == mn) {
-						match = true;
-						std::string catPrefix = animName.substr(0, sp + 1);
-						std::string baseName = animName.substr(sp + 1);
-						animPath = "animations/" + catPrefix + sanitizeWindowsFilename(baseName + ".animation.json");
-					}
-				}
-				else if (animName == mn) {
-					match = true;
-					if (cat == "vehicles")
-						animPath = "animations/vehicle/" + sanitizeWindowsFilename(mn + ".animation.json");
-					else
-						animPath = "animations/" + sanitizeWindowsFilename(mn + ".animation.json");
-				}
-				if (match) { entry["animation"] = animPath; break; }
-			}
-
-			for (const auto& [animName, animData] : m_animControllerFiles) {
-				bool match = false;
-				std::string animPath;
-				if (animName.find('/') != std::string::npos) {
-					auto sp = animName.find('/');
-					if (animName.substr(sp + 1) == mn) {
-						match = true;
-						std::string catPrefix = animName.substr(0, sp + 1);
-						std::string baseName = animName.substr(sp + 1);
-						animPath = "controller/" + catPrefix + sanitizeWindowsFilename(baseName + ".json");
-					}
-				}
-				else if (animName == mn) {
-					match = true;
-					if (cat == "vehicles")
-						animPath = "controller/vehicle/" + sanitizeWindowsFilename(mn + ".json");
-					else
-						animPath = "controller/" + sanitizeWindowsFilename(mn + ".json");
-				}
-				if (match) { entry["controller"] = animPath; break; }
-			}
-
-			for (const auto& [texName, texData] : m_textureFiles) {
-				if (texName == mn || texName.starts_with(mn + "_")) {
-					entry["texture"] = "textures/" + sanitizeWindowsFilename(mn + ".png");
-					break;
-				}
-			}
-
-			section[mn] = entry;
-		}
-		files[cat] = section;
-	}
-
-	return files;
-}
-
-void YSMParserV3::ParseLegacyYSMInfo(BufferReader& reader)
+YSMParserV3::Json YSMParserV3::ParseLegacyYSMInfo(BufferReader& reader)
 {
 	using json = nlohmann::ordered_json;
 
 	std::string info_name = reader.readString();
 	std::string info_tips = reader.readString();
-	uint32_t extraAnims = reader.readVarint();
+	uint32_t extraAnims = reader.readCount();
 	json jinfo_extra_animation_names = json::array();
 	for (uint32_t i = 0; i < extraAnims; i++)
 	{
 		jinfo_extra_animation_names.push_back(reader.readString());
 	}
-	uint32_t authors = reader.readVarint();
+	uint32_t authors = reader.readCount();
 	json jAuthors = json::array();
 	for (uint32_t i = 0; i < authors; i++)
 	{
 		jAuthors.push_back(reader.readString());
 	}
 	std::string info_license = reader.readString();
-	bool info_free = (bool)reader.readVarint();
+	bool info_free = reader.readBool();
 
 
 	json j = json::object();
@@ -1576,19 +931,7 @@ void YSMParserV3::ParseLegacyYSMInfo(BufferReader& reader)
 	j["free"] = info_free;
 
 
-	std::string result;
-	if (this->isFormatJson())
-	{
-		result = j.dump(4, ' ', false, json::error_handler_t::replace);
-	}
-	else
-	{
-		result = j.dump(-1, ' ', false, json::error_handler_t::replace);
-	}
-
-	m_infoJsonFile.assign(result.begin(), result.end());
-
-	ParserLog::trace_stream() << "[DEBUG - info.json]\n" << result << std::endl;
+	return j;
 }
 
 std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
@@ -1670,25 +1013,21 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 	root["format_version"] = "1.8.0";
 	OrderedObjectBuilder animationsDesc;
 
-	std::string hash;
-	if (m_format > 15) {
-		hash = reader.readString();
-	}
-	uint32_t animCount = reader.readVarint();
+	uint32_t animCount = reader.readCount();
 	for (uint32_t anim = 0; anim < animCount; ++anim) {
 		// 读取动画名称 (使用 Varint 长度)
 		std::string animName = reader.readString();
 		json animObj = reservedObject(10);
 
 		// 读取动画长度 "animation_length"
-		float animLen = reader.readFloat() / 20;
-		if (animLen > 0.0f && !std::isinf(animLen)) {
+		float animLen = reader.readFloat(true) / 20;
+		if (std::isfinite(animLen)) {
 			animObj["animation_length"] = animLen;
 		}
 
 
 		// 是否循环 "loop"
-		LoopMode loop = static_cast<LoopMode>(reader.readVarint());
+		LoopMode loop = static_cast<LoopMode>(reader.readU32(3));
 		if (loop == LoopMode::LOOP) {
 			animObj["loop"] = true;
 		}
@@ -1696,12 +1035,12 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 			animObj["loop"] = "hold_on_last_frame";
 		}
 
-		if (m_format > 9) {
+		if (m_format >= 10) {
 			auto readOptionalMolang = [&](const char* key) {
-				if (reader.readVarint() == 0) {
+				if (!reader.readBool()) {
 					return;
 				}
-				const uint32_t type = reader.readVarint();
+				const auto type = reader.readU32(2);
 				if (type == 1) {
 					animObj[key] = reader.readFloat();
 				}
@@ -1715,13 +1054,13 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 			readOptionalMolang("start_delay");
 			readOptionalMolang("loop_delay");
 			readOptionalMolang("blend_weight");
-			if (reader.readVarint() != 0) {
-				animObj["override_previous_animation"] = reader.readVarint() != 0;
+			if (reader.readBool()) {
+				animObj["override_previous_animation"] = reader.readBool();
 			}
 		}
 
 		// 读取 Bone 数量 (Varint) "bones"
-		uint32_t boneCount = reader.readVarint();
+		uint32_t boneCount = reader.readCount();
 		log_animation_header(animName, animLen, loop, boneCount);
 		OrderedObjectBuilder bonesObj;
 
@@ -1767,7 +1106,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 			// 如果只有一个关键帧，直接返回
 			if (channel->bone.size() == 1 && channel->bone[0].first == 0.0f &&
 				!channel->bone[0].second.pre.has_value() &&
-				channel->bone[0].second.lerp_mode == LerpMode::LINEAR) {
+				channel->bone[0].second.lerp_mode == LerpMode::NONE) {
 				return molangToJson(channel->bone[0].second.post);
 			}
 
@@ -1778,21 +1117,12 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 			auto& vec = static_cast<base_vector_t&>(keyframes.get_ref<json::object_t&>());
 
 			vec.reserve(channel->bone.size());
-			std::string t_str;
-			t_str.reserve(32);
 			for (const auto& kf_pair : channel->bone) {
 				float time = kf_pair.first;
 				const Keyframe& kf = kf_pair.second;
-				if (std::abs(time) < 1e-6f) {
-					t_str = "0.0";
-				}
-				else {
-					t_str = formatFixedTrimmed(time);
-				}
-
-
+				auto t_str = timeKey(time);
 				json val;
-				if (!kf.pre.has_value() && kf.lerp_mode == LerpMode::LINEAR) {
+				if (!kf.pre.has_value() && kf.lerp_mode == LerpMode::NONE) {
 					val = molangToJson(kf.post);
 				}
 				else {
@@ -1805,8 +1135,8 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 						kfData["post"] = molangToJson(kf.post);
 					}
 
-					if (kf.lerp_mode == LerpMode::STEP) {
-						kfData["lerp_mode"] = "step";
+					if (kf.lerp_mode == LerpMode::LINEAR) {
+						kfData["lerp_mode"] = "linear";
 					}
 					else if (kf.lerp_mode == LerpMode::CATMULLROM) {
 						kfData["lerp_mode"] = "catmullrom";
@@ -1815,7 +1145,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 				}
 
 				if (!vec.empty() && vec.back().first == t_str) {
-					vec.back().second = std::move(val); // 应该不会触发
+					vec.back().second = std::move(val);
 				}
 				else {
 					vec.emplace_back(std::move(t_str), std::move(val));
@@ -1853,29 +1183,30 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 
 		auto tl = parseTimeLine(reader);
 		if (tl.has_value() && !tl->times.empty()) {
-			OrderedObjectBuilder tlObj;
-			for (const auto& item : tl->times) {
-				json eventArr = json::array();
-				for (const auto& str : item.second) {
-					eventArr.push_back(str);
-				}
-				tlObj.set(formatGeneral(item.first), std::move(eventArr));
+			json tlObj = json::object();
+			for (const auto& [time, events] : tl->times) {
+				auto& target = tlObj[timeKey(time)];
+				if (target.is_null()) target = json::array();
+				for (const auto& event : events) target.push_back(event);
 			}
-			animObj["timeline"] = tlObj.take();
+			animObj["timeline"] = std::move(tlObj);
 		}
 
-		if (m_format > 9) {
+		if (m_format >= 11) {
 			auto sound_effects = parseEffect(reader);
 
 			if (sound_effects.has_value() && !sound_effects->effects.empty()) {
-				OrderedObjectBuilder efObj;
-				for (const auto& item : sound_effects->effects) {
-					json effItem = json::object();
-					effItem["effect"] = item.second;
-
-					efObj.set(std::abs(item.first) < 1e-6f ? std::string("0.0") : formatGeneral(item.first), std::move(effItem));
+				json efObj = json::object();
+				for (const auto& [time, effect] : sound_effects->effects) {
+					auto& target = efObj[timeKey(time)];
+					json item = { { "effect", effect } };
+					if (target.is_null()) target = std::move(item);
+					else {
+						if (!target.is_array()) target = json::array({ target });
+						target.push_back(std::move(item));
+					}
 				}
-				animObj["sound_effects"] = efObj.take();
+				animObj["sound_effects"] = std::move(efObj);
 			}
 			log_animation_footer(animName, tl, sound_effects);
 		}
@@ -1904,73 +1235,6 @@ std::vector<uint8_t> YSMParserV3::ParseAnimations(BufferReader& reader)
 
 	std::vector<uint8_t> animData(result.begin(), result.end());
 	return animData;
-}
-
-std::vector<uint8_t> YSMParserV3::ParseSpecialImage(BufferReader& reader)
-{
-	std::string hash = reader.readString();
-	std::vector<uint8_t> fileData = reader.readByteSequence();
-	return fileData;
-}
-
-void YSMParserV3::ParseSoundFiles(BufferReader& reader)
-{
-	uint32_t cnt = reader.readVarint();
-	for (uint32_t i = 0; i < cnt; i++)
-	{
-		std::string name = reader.readString();
-		if (m_format > 15) {
-			std::string hash = reader.readString();
-		}
-		std::vector<uint8_t> fileData = reader.readByteSequence();
-		m_soundFiles.push_back({ name, fileData });
-	}
-}
-
-void YSMParserV3::ParseFunctionFiles(BufferReader& reader)
-{
-	uint32_t cnt = reader.readVarint();
-	for (uint32_t i = 0; i < cnt; i++)
-	{
-		std::string name = reader.readString();
-		std::string hash = reader.readString();
-		std::vector<uint8_t> fileData = reader.readByteSequence();
-		m_functionFiles.push_back({ name, fileData });
-	}
-}
-
-void YSMParserV3::ParseLanguageFiles(BufferReader& reader)
-{
-	using json = nlohmann::ordered_json;
-	uint32_t cnt = reader.readVarint();
-	// 创建根 JSON 数组，用于存放多个语言文件对象
-	for (uint32_t i = 0; i < cnt; i++) {
-		std::string name = reader.readString();
-		std::string hash = reader.readString();
-
-		// 创建一个对象来存放键值对
-		json nodesData = json::object();
-
-		uint32_t nodes = reader.readVarint();
-		for (uint32_t j = 0; j < nodes; j++) {
-			std::string nodeName = reader.readString();
-			std::string nodeValue = reader.readString();
-
-			// 将节点存入 nodes 对象
-			nodesData[nodeName] = nodeValue;
-		}
-		std::string result;
-		if (this->isFormatJson())
-		{
-			result = nodesData.dump(4, ' ', false, json::error_handler_t::replace);
-		}
-		else
-		{
-			result = nodesData.dump(-1, ' ', false, json::error_handler_t::replace);
-		}
-		std::vector<uint8_t> data(result.begin(), result.end());
-		m_languageFiles.push_back({ name ,data });
-	}
 }
 
 std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader)
@@ -2037,7 +1301,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 	OrderedObjectBuilder controllers;
 
 	// 读取控制器数量
-	uint32_t animCount = reader.readVarint();
+	uint32_t animCount = reader.readCount();
 	for (uint32_t anim = 0; anim < animCount; ++anim) {
 		std::string animName = reader.readString();
 		json controllerData = reservedObject(2);
@@ -2049,7 +1313,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 		}
 
 		OrderedObjectBuilder statesData;
-		uint32_t statesCount = reader.readVarint();
+		uint32_t statesCount = reader.readCount();
 		// log_controller_header(controllerName, animName, statesCount, initialState);
 		//ParserLog::tracef("statesCount=%i, 0x%08zX\n", statesCount, reader.offset);
 
@@ -2066,7 +1330,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 			bool debugShortestPath = false;
 
 			// 1. 解析 Animations
-			uint32_t animationsSize = reader.readVarint();
+			uint32_t animationsSize = reader.readCount();
 			//ParserLog::tracef("animationsSize=%i, 0x%08zX\n", animationsSize, reader.offset);
 			if (animationsSize > 0) {
 				json animArray = json::array();
@@ -2090,7 +1354,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 			}
 
 			//  Transitions
-			uint32_t transitionsSize = reader.readVarint();
+			uint32_t transitionsSize = reader.readCount();
 			if (transitionsSize > 0) {
 				json transArray = json::array();
 				for (uint32_t j = 0; j < transitionsSize; j++) {
@@ -2109,7 +1373,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 
 			ParserLog::tracef("unk flag1 at: 0x%08zX\n", reader.offset);
 			// on_entry
-			uint32_t onEntryCount = reader.readVarint();
+			uint32_t onEntryCount = reader.readCount();
 			if (onEntryCount > 0) {
 				json entryArray = json::array();
 				for (uint32_t j = 0; j < onEntryCount; j++) {
@@ -2122,7 +1386,7 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 			}
 
 			//  on_exit
-			uint32_t onExitCount = reader.readVarint();
+			uint32_t onExitCount = reader.readCount();
 			if (onExitCount > 0) {
 				json exitArray = json::array();
 				for (uint32_t j = 0; j < onExitCount; j++) {
@@ -2135,38 +1399,38 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 			}
 
 			// blend_transitions
-			if (reader.readVarint() != 0) {
+			if (m_format < 15 || reader.readBool()) {
 				float blendVal = reader.readFloat();
 				stateObj["blend_transition"] = blendVal;
 				debugBlendValue = blendVal;
 			}
 			else {
-				uint32_t blend_transitions_count = reader.readVarint();
+				uint32_t blend_transitions_count = reader.readCount();
 				if (blend_transitions_count > 0) {
 					json blendObj = json::object();
 					for (uint32_t j = 0; j < blend_transitions_count; j++) {
 						float bk = reader.readFloat();
 						float bv = reader.readFloat();
-						// 因为 JSON 对象键只能是字符串，所以将 float 转换为 string
-						blendObj[std::to_string(bk)] = bv;
+						const auto key = timeKey(bk);
+						if (blendObj.contains(key)) throw std::runtime_error("Duplicate blend point");
+						blendObj[key] = bv;
 					}
 					if (isVerbose()) {
 						debugBlendTransitions = blendObj;
 					}
-					stateObj["blend_transitions"] = std::move(blendObj);
+					stateObj["blend_transition"] = std::move(blendObj);
 				}
 			}
 
 			// 6. 解析 blend_via_shortest_path
-			if (reader.readVarint() != 0) {
+			if (reader.readBool()) {
 				stateObj["blend_via_shortest_path"] = true;
 				debugShortestPath = true;
 			}
 
 
-			//// VERSION==26不存在，>=28存在，解析 sound_effects
-			if (m_format > 26) {
-				uint32_t soundEffectsCount = reader.readVarint();
+			if (m_format >= 28) {
+				uint32_t soundEffectsCount = reader.readCount();
 				if (soundEffectsCount > 0) {
 					json soundEffectsArray = json::array();
 					for (uint32_t j = 0; j < soundEffectsCount; j++) {
@@ -2217,624 +1481,373 @@ std::vector<uint8_t> YSMParserV3::ParseAnimationControllers(BufferReader& reader
 	return data;
 }
 
-void YSMParserV3::ParseTextureFiles(BufferReader& reader)
-{
-	uint32_t cnt = reader.readVarint();
-	for (uint32_t i = 0; i < cnt; i++)
-	{
-		std::string name = reader.readString();
-		std::string hash = reader.readString();
-		ParserLog::tracef("Reading Image: %s, %s\n", name.c_str(), hash.c_str());
-		std::vector<uint8_t> fileData = reader.readByteSequence();
-		uint32_t width, height;
-		width = reader.readVarint();
-		height = reader.readVarint();
-		ParserLog::tracef("Finish Texture at: 0x%08zX\n", reader.offset);
+namespace {
+using OrderedJson = nlohmann::ordered_json;
 
-		uint32_t image_format = reader.readVarint();
-		uint32_t frame_count = reader.readVarint();
-		Images::validateImageMetadata(name, reader.offset, image_format, frame_count);
+static std::vector<uint8_t> jsonBytes(const OrderedJson& value, bool pretty) {
+	const auto text = value.dump(pretty ? 4 : -1);
+	return { text.begin(), text.end() };
+}
 
-		uint32_t subTextureSize = reader.readVarint();
-		for (uint32_t i = 0; i < subTextureSize; i++) {
-			uint32_t specular_type = reader.readVarint(); // 1为NORMAL，2为高光
-			auto specialImageData = ParseSpecialImage(reader);
-			std::string suffix = (specular_type == 1) ? "_normal" : (specular_type == 2 ? "_specular" : "_special");
-			m_specialImageFiles.push_back({ name + suffix, specialImageData });
-
-			uint32_t sp_w = reader.readVarint();
-			uint32_t sp_h = reader.readVarint();
-			uint32_t sp_format = reader.readVarint();
-			uint32_t sp_frames = reader.readVarint();
-			Images::validateImageMetadata(name + suffix, reader.offset, sp_format, sp_frames);
-		}
-
-		m_textureFiles.push_back({ name, fileData });
+template <typename Key, typename ReadKey, typename ReadValue>
+void readMap(BufferReader& reader, ReadKey readKey, ReadValue readValue) {
+	std::unordered_set<Key> keys;
+	for (auto n = reader.readCount(); n; --n) {
+		auto key = readKey();
+		if (!keys.insert(key).second) throw std::runtime_error("Duplicate map key at byte " + std::to_string(reader.offset));
+		readValue(std::move(key));
 	}
 }
 
-void YSMParserV3::deserialize(const uint8_t* bufferData, size_t size) {
-	BufferReader reader{ bufferData, size, 0 };
-	uint32_t version = reader.readDword();
-	if (version != m_format) throw new ParserUnSupportVersionException();
-	if (m_format < 4) {
-		deserializeLegacyV1(reader);
-	}
-	else if (m_format <= 15) {
-		deserializeLegacyV15(reader);
-	}
-	else {
-		deserializeModern(reader);
-	}
+template <typename ReadValue>
+void readNamed(BufferReader& reader, ReadValue readValue) {
+	readMap<std::string>(reader, [&] { return reader.readString(); }, readValue);
 }
 
-void YSMParserV3::deserializeLegacyV1(BufferReader& reader) {
-	uint32_t featureCount = reader.readVarint();
-	for (uint32_t i = 0; i < featureCount; ++i) {
-		reader.readVarint();
-	}
-
-	uint32_t modelCount = reader.readVarint();
-	std::vector<uint32_t> modelIds;
-	for (uint32_t i = 0; i < modelCount; ++i) {
-		uint32_t modelId = reader.readVarint();
-		modelIds.push_back(modelId);
-		if (reader.readVarint() == 0) continue;
-		auto model = ParseModels(reader);
-
-		std::string modelName;
-		if (modelId == 1) modelName = "main";
-		else if (modelId == 2) modelName = "arm";
-		else if (modelId == 3) modelName = "arrow";
-		else throw ParserUnknownField();
-		m_modelFiles.push_back({ modelName, model });
-
-
-		ParserLog::tracef("Parse Models finish. 0x%08zX\n", reader.offset);
-	}
-
-
-	uint32_t animationBlobCount = reader.readVarint();
-	std::vector<uint32_t> animIds;
-	for (uint32_t i = 0; i < animationBlobCount; ++i) {
-		uint32_t modelId = reader.readVarint();
-		animIds.push_back(modelId);
-		if (reader.readVarint() == 0) continue;
-		auto anim = ParseAnimations(reader);
-		m_animationFiles.push_back({ GetAnimationModelName(modelId, false), anim });
-	}
-
-
-	ParserLog::tracef("Parse Animations finish. 0x%08zX\n", reader.offset);
-
-	uint32_t customTextureCount = reader.readVarint();
-	for (uint32_t i = 0; i < customTextureCount; ++i) {
-		std::string textureName = reader.readString();
-		ParserLog::tracef("texture %s at 0x%08zX\n", textureName.c_str(), reader.offset);
-		if (textureName == "/ARROW\\") {
-			textureName = "arrow";
-		}
-
-		if (m_format < 4) {
-			if (reader.readVarint() != 1) throw ParserUnknownField();
-		}
-
-		std::vector<uint8_t> fileData = reader.readByteSequence();
-		uint32_t width = reader.readVarint();
-		uint32_t height = reader.readVarint();
-		auto pngBytes = encodeRgbaToPngMemory(fileData, width, height);
-		if (pngBytes.empty()) {
-			throw ParserUnknownField();
-		}
-		m_textureFiles.push_back({ textureName, pngBytes });
-	}
-
-	ParserLog::tracef("Parse Textures finish. 0x%08zX\n", reader.offset);
-
-
-	uint32_t modelTableSize = reader.readVarint();
-	for (uint32_t i = 0; i < modelTableSize; ++i) {
-		uint32_t modelId = reader.readVarint();
-		std::string modelHash = reader.readString();
-		auto it = std::find(modelIds.begin(), modelIds.end(), modelId);
-		if (it != modelIds.end()) {
-			size_t idx = std::distance(modelIds.begin(), it);
-			if (idx < m_modelFiles.size()) {
-				// m_modelFiles[idx].first = modelHash;
-			}
-		}
-	}
-
-	uint32_t animationsTableSize = reader.readVarint();
-	for (uint32_t i = 0; i < animationsTableSize; ++i) {
-		uint32_t animationId = reader.readVarint();
-		std::string animationHash = reader.readString();
-		auto it = std::find(animIds.begin(), animIds.end(), animationId);
-		if (it != animIds.end()) {
-			size_t idx = std::distance(animIds.begin(), it);
-			if (idx < m_animationFiles.size()) {
-				// m_animationFiles[idx].first = animationHash;
-			}
-		}
-	}
-
-	uint32_t textureTableSize = reader.readVarint();
-	for (uint32_t i = 0; i < textureTableSize; ++i) {
-		std::string textureName = reader.readString();
-		std::string textureHash = reader.readString();
-		bool matched = false;
-		for (auto& item : m_textureFiles) {
-			if (item.first == textureName) {
-				// item.first = textureHash;
-				matched = true;
-				break;
-			}
-		}
-		if (!matched && i < m_textureFiles.size()) {
-			// m_textureFiles[i].first = textureHash;
-		}
-	}
-
-
-	ParserLog::tracef("FINISH ALL 0x%08zX\n", reader.offset);
-
+template <typename ReadValue>
+void readSlots(BufferReader& reader, uint32_t limit, ReadValue readValue) {
+	readMap<uint32_t>(reader, [&] {
+		const auto id = reader.readU32(limit);
+		if (!id) throw ParserUnknownField();
+		return id;
+	}, readValue);
 }
 
-void YSMParserV3::deserializeLegacyV15(BufferReader& reader) {
-	uint32_t featureCount = reader.readVarint();
-	for (uint32_t i = 0; i < featureCount; ++i) {
-		reader.readVarint();
+OrderedJson readPairs(BufferReader& reader) {
+	OrderedObjectBuilder pairs;
+	readNamed(reader, [&](std::string key) { pairs.set(std::move(key), reader.readString()); });
+	return pairs.take();
+}
+
+constexpr const char* modelSlots[] = { "", "main", "arm", "arrow" };
+constexpr const char* animationSlots[] = { "", "main", "arm", "extra", "tac", "arrow", "carryon", "parcool",
+	"swem", "slashblade", "tlm", "fp_arm", "immersive_melodies", "irons_spell_books" };
+
+std::string legacyTextureName(uint32_t format, std::string name) {
+	if (format == 1 && name.ends_with(".png")) {
+		if (name == "arrow.png") return "/ARROW\\";
+		name.resize(name.size() - 4);
 	}
+	return name;
+}
+}
 
-	uint32_t modelCount = reader.readVarint();
-	std::vector<uint32_t> modelIds;
-	for (uint32_t i = 0; i < modelCount; ++i) {
-		uint32_t modelId = reader.readVarint();
-		modelIds.push_back(modelId);
-		if (reader.readVarint() == 0) continue;
-		auto model = ParseModels(reader);
+YSMParserV3::Asset YSMParserV3::parseAsset(BufferReader& reader, std::string name, Bytes (YSMParserV3::*body)(BufferReader&)) {
+	Asset asset;
+	asset.name = std::move(name);
+	if (m_format >= 19) asset.hash = reader.readStringBytes();
+	asset.data = (this->*body)(reader);
+	return asset;
+}
 
-		std::string modelName;
-		if (modelId == 1) modelName = "main";
-		else if (modelId == 2) modelName = "arm";
-		else if (modelId == 3) modelName = "arrow";
-		else throw ParserUnknownField();
-		m_modelFiles.push_back({ modelName, model });
+YSMParserV3::Image YSMParserV3::parseImage(BufferReader& reader, bool withHash) {
+	Image image;
+	if (withHash) image.hash = reader.readStringBytes();
+	image.data = reader.readByteSequence(66u << 20);
+	image.width = reader.readU32();
+	image.height = reader.readU32();
+	YSMV3::validateImageSize(image.width, image.height);
+	if (m_format >= 23) {
+		image.encoding = reader.readU32(5);
+		image.frames = reader.readU32();
+		if (!image.encoding || image.frames != 1) throw std::runtime_error("Unsupported image encoding or frame count");
 	}
-
-	uint32_t animationBlobCount = reader.readVarint();
-	std::vector<uint32_t> animIds;
-	for (uint32_t i = 0; i < animationBlobCount; ++i) {
-		uint32_t modelId = reader.readVarint();
-		animIds.push_back(modelId);
-		if (reader.readVarint() == 0) continue;
-		auto anim = ParseAnimations(reader);
-		m_animationFiles.push_back({ GetAnimationModelName(modelId, false), anim });
+	if (image.encoding == 1) {
+		if (image.data.size() != uint64_t(image.width) * image.height * 4)
+			throw std::runtime_error("Invalid RGBA payload size");
+	} else {
+		const auto info = YSMV3::encodedImageInfo(image.data);
+		if (info.format != image.encoding || info.width != image.width || info.height != image.height)
+			throw std::runtime_error("Inconsistent image metadata at byte " + std::to_string(reader.offset));
 	}
+	return image;
+}
 
-	if (m_format > 9) {
-		ParserLog::tracef("start Controllers 0x%08zX\n", reader.offset);
+void YSMParserV3::parseImages(BufferReader& reader, std::vector<Image>& images) {
+	readNamed(reader, [&](std::string name) {
+		auto image = parseImage(reader, false);
+		image.name = std::move(name);
+		images.push_back(std::move(image));
+	});
+}
 
-		uint32_t animControllerCount = reader.readVarint();
-		for (uint32_t i = 0; i < animControllerCount; i++)
-		{
-			// 全局控制器的名称和 hash
-			std::string controllerName;
-			std::string hash;
-			if (m_format <= 15) {
-				controllerName = "controller";
-				if (reader.readVarint() == 0) continue;
-			}
-			else {
-				controllerName = reader.readString();
-				hash = reader.readString();
-			}
-			auto animController = ParseAnimationControllers(reader);
-			m_animControllerFiles.push_back({ controllerName, animController });
+YSMParserV3::Texture YSMParserV3::parseTexture(BufferReader& reader, std::string name) {
+	Texture texture;
+	texture.uv = parseImage(reader, m_format >= 19);
+	texture.uv.name = std::move(name);
+	if (m_format >= 3) readSlots(reader, 2, [&](uint32_t type) {
+		(type == 1 ? texture.normal : texture.specular) = parseImage(reader, m_format >= 19);
+	});
+	return texture;
+}
+
+void YSMParserV3::parseCommonAssets(BufferReader& reader) {
+	auto group = [&](std::vector<Asset>& files, auto parseBody) {
+		std::unordered_map<std::string, size_t> indices;
+		readNamed(reader, [&](std::string name) {
+			Asset file;
+			if (m_format >= 19) file.hash = reader.readStringBytes();
+			else indices.emplace(name, files.size());
+			file.name = std::move(name);
+			file.data = parseBody(file.name);
+			files.push_back(std::move(file));
+		});
+		if (m_format < 19) {
+			readNamed(reader, [&](const std::string& name) {
+				auto hash = reader.readStringBytes();
+				if (auto it = indices.find(name); it != indices.end()) files[it->second].hash = std::move(hash);
+			});
 		}
+	};
+	if (m_format >= 11) group(m_project.sounds, [&](const std::string& name) {
+		if (name.empty()) throw std::runtime_error("Empty sound name");
+		auto sound = reader.readByteSequence(4u << 20);
+		if (sound.size() < 4 || std::memcmp(sound.data(), "OggS", 4) != 0)
+			ParserLog::warn("Unrecognized sound, preserving original bytes: " + name);
+		return sound;
+	});
+	if (m_format >= 16) group(m_project.functions, [&](const std::string&) {
+		const auto text = reader.readString();
+		return Bytes(text.begin(), text.end());
+	});
+	if (m_format >= 18) group(m_project.languages, [&](const std::string&) {
+		return jsonBytes(readPairs(reader), isFormatJson());
+	});
+}
 
-		uint32_t animationControllerTableSize = reader.readVarint();
-		for (uint32_t i = 0; i < animationControllerTableSize; ++i) {
-			std::string controllerName = reader.readString();
-			std::string controllerHash = reader.readString();
-			if (i < m_animControllerFiles.size()) {
-				// m_animControllerFiles[i].first = controllerHash;
-			}
-		}
+void YSMParserV3::deserializeLegacy(BufferReader& reader) {
+	auto& project = m_project;
+	project.hasPlayer = true;
+	for (auto n = reader.readCount(); n; --n) {
+		if (!reader.readU32(3)) throw ParserUnknownField();
 	}
-
-	ParserLog::tracef("Reading Textures. 0x%08zX\n", reader.offset);
-	uint32_t customTextureCount = reader.readVarint();
-	for (uint32_t i = 0; i < customTextureCount; ++i) {
-		std::string textureName = reader.readString();
-		if (textureName == "/ARROW\\") {
-			textureName = "arrow";
+	readSlots(reader, 3, [&](uint32_t id) {
+		if (!reader.readBool()) return;
+		auto model = parseAsset(reader, modelSlots[id], &YSMParserV3::ParseModels);
+		if (id == 3) project.arrow.model = std::move(model);
+		else project.models.push_back(std::move(model));
+	});
+	readSlots(reader, 11, [&](uint32_t id) {
+		if (!reader.readBool()) return;
+		auto anim = parseAsset(reader, animationSlots[id], &YSMParserV3::ParseAnimations);
+		if (id == 5) project.arrow.animation = std::move(anim);
+		else project.animations.push_back(std::move(anim));
+	});
+	if (m_format >= 10) {
+		std::vector<std::optional<Asset>> slots;
+		for (auto n = reader.readCount(); n; --n) {
+			auto& slot = slots.emplace_back();
+			if (reader.readBool()) slot = parseAsset(reader, {}, &YSMParserV3::ParseAnimationControllers);
 		}
-		std::vector<uint8_t> fileData = reader.readByteSequence();
-		uint32_t width = reader.readVarint();
-		uint32_t height = reader.readVarint();
-		auto pngBytes = encodeRgbaToPngMemory(fileData, width, height);
-		if (pngBytes.empty()) {
-			throw ParserUnknownField();
-		}
-		m_textureFiles.push_back({ textureName, pngBytes });
-		ParserLog::tracef("sub texture 0x%08zX\n", reader.offset);
-
-		uint32_t subTextureSize = reader.readVarint();
-		for (uint32_t i = 0; i < subTextureSize; i++) {
-			uint32_t specular_type = reader.readVarint(); // 1为NORMAL，2为高光
-
-			std::vector<uint8_t> fileData = reader.readByteSequence();
-			uint32_t width = reader.readVarint();
-			uint32_t height = reader.readVarint();
-			auto pngBytes = encodeRgbaToPngMemory(fileData, width, height);
-			if (pngBytes.empty()) {
-				throw ParserUnknownField();
-			}
-			std::string suffix = (specular_type == 1) ? "_normal" : (specular_type == 2 ? "_specular" : "_special");
-			m_specialImageFiles.push_back({ textureName + suffix, pngBytes });
-		}
+		size_t index = 0;
+		readNamed(reader, [&](std::string name) {
+			auto hash = reader.readStringBytes();
+			if (index == slots.size()) throw std::runtime_error("Extra legacy controller name");
+			auto& slot = slots[index++];
+			if (!slot) return;
+			slot->name = std::move(name);
+			slot->hash = std::move(hash);
+			project.controllers.push_back(std::move(*slot));
+		});
+		if (index != slots.size()) throw std::runtime_error("Missing legacy controller name");
 	}
-
-	ParserLog::tracef("Finish Textures. 0x%08zX\n", reader.offset);
-
-	if (m_format > 9) {
-		ParseSoundFiles(reader);
-
-		ParserLog::tracef("Finish Sounds 0x%08zX\n", reader.offset);
-
-		uint32_t soundTableCount = reader.readVarint();
-		for (uint32_t i = 0; i < soundTableCount; ++i) {
-			std::string soundName = reader.readString();
-			std::string soundHash = reader.readString();
-			for (auto& item : m_soundFiles) {
-				if (item.first == soundName) {
-					// item.first = soundHash;
-					break;
-				}
-			}
+	std::unordered_map<std::string, size_t> textureIndex;
+	readNamed(reader, [&](std::string name) {
+		name = legacyTextureName(m_format, std::move(name));
+		if (m_format < 3 && !reader.readBool()) throw std::runtime_error("Missing legacy texture");
+		if (name == "/ARROW\\") project.arrow.texture = parseTexture(reader, "arrow");
+		else {
+			textureIndex.emplace(name, project.textures.size());
+			project.textures.push_back(parseTexture(reader, std::move(name)));
 		}
-	}
-
-	uint32_t extraTextureCount = reader.readVarint();
-	for (uint32_t i = 0; i < extraTextureCount; ++i) {
-		std::string textureName = reader.readString();
-		std::vector<uint8_t> fileData = reader.readByteSequence();
-		uint32_t width = reader.readVarint();
-		uint32_t height = reader.readVarint();
-		auto pngBytes = encodeRgbaToPngMemory(fileData, width, height);
-		if (pngBytes.empty()) {
-			throw ParserUnknownField();
-		}
-		m_avatarFiles.push_back({ textureName, pngBytes });
-	}
-
-	uint32_t modelTableSize = reader.readVarint();
-	for (uint32_t i = 0; i < modelTableSize; ++i) {
-		uint32_t modelId = reader.readVarint();
-		std::string modelHash = reader.readString();
-		auto it = std::find(modelIds.begin(), modelIds.end(), modelId);
-		if (it != modelIds.end()) {
-			size_t idx = std::distance(modelIds.begin(), it);
-			if (idx < m_modelFiles.size()) {
-				// m_modelFiles[idx].first = modelHash;
-			}
-		}
-	}
-
-	uint32_t animationsTableSize = reader.readVarint();
-	for (uint32_t i = 0; i < animationsTableSize; ++i) {
-		uint32_t animationId = reader.readVarint();
-		std::string animationHash = reader.readString();
-		auto it = std::find(animIds.begin(), animIds.end(), animationId);
-		if (it != animIds.end()) {
-			size_t idx = std::distance(animIds.begin(), it);
-			if (idx < m_animationFiles.size()) {
-				// m_animationFiles[idx].first = animationHash;
-			}
-		}
-	}
-
-	size_t specialImageIdx = 0;
-	uint32_t textureTableSize = reader.readVarint();
-	for (uint32_t i = 0; i < textureTableSize; ++i) {
-		std::string textureName = reader.readString();
-		std::string textureHash = reader.readString();
-		bool matched = false;
-		for (auto& item : m_textureFiles) {
-			if (item.first == textureName) {
-				// item.first = textureHash;
-				matched = true;
-				break;
-			}
-		}
-		if (!matched && i < m_textureFiles.size()) {
-			// m_textureFiles[i].first = textureHash;
-		}
-
-		ParserLog::tracef("Ready for read 0x%08zX\n", reader.offset);
-		uint32_t subTextureSize = reader.readVarint();
-		ParserLog::tracef("Finish [%d] 0x%08zX\n", subTextureSize, reader.offset);
-
-		for (uint32_t i = 0; i < subTextureSize; i++) {
-			uint32_t specular_type = reader.readVarint(); // 1为NORMAL，2为高光
-			std::string textureHash = reader.readString();
-
-			if (specialImageIdx < m_specialImageFiles.size()) {
-				// m_specialImageFiles[specialImageIdx].first = textureHash;
-				specialImageIdx++;
-			}
-		}
-	}
-
-
-	ParserLog::tracef("Finish All Tabel 0x%08zX\n", reader.offset);
-
-	ParseYSMJson(reader);
+	});
+	parseCommonAssets(reader);
+	if (m_format >= 4) parseImages(reader, project.avatars);
+	auto hashes = [&](std::vector<Asset>& files, std::optional<Asset>& arrow, const auto& slots, uint32_t maxId) {
+		readSlots(reader, maxId, [&](uint32_t id) {
+			const auto hash = reader.readStringBytes();
+			if (arrow && arrow->name == slots[id]) arrow->hash = hash;
+			for (auto& asset : files) if (asset.name == slots[id]) asset.hash = hash;
+		});
+	};
+	hashes(project.models, project.arrow.model, modelSlots, 3);
+	hashes(project.animations, project.arrow.animation, animationSlots, 11);
+	readNamed(reader, [&](std::string name) {
+		name = legacyTextureName(m_format, std::move(name));
+		Texture* texture = nullptr;
+		if (name == "/ARROW\\" && project.arrow.texture) texture = &*project.arrow.texture;
+		else if (auto it = textureIndex.find(name); it != textureIndex.end()) texture = &project.textures[it->second];
+		auto hash = reader.readStringBytes();
+		if (texture) texture->uv.hash = std::move(hash);
+		if (m_format >= 3) readSlots(reader, 2, [&](uint32_t layer) {
+			auto layerHash = reader.readStringBytes();
+			if (!texture) return;
+			auto& image = layer == 1 ? texture->normal : texture->specular;
+			if (image) image->hash = std::move(layerHash);
+		});
+	});
 }
 
 void YSMParserV3::deserializeModern(BufferReader& reader) {
-	// Sound
-	ParseSoundFiles(reader);
-	ParserLog::tracef("Parse Sound finish. 0x%08zX\n", reader.offset);
-
-	// Function
-	ParseFunctionFiles(reader);
-	ParserLog::tracef("Parse Function finish. 0x%08zX\n", reader.offset);
-
-	// language
-	ParseLanguageFiles(reader);
-	ParserLog::tracef("Parse Language finish. 0x%08zX\n", reader.offset);
-
-	auto parseSubEntity = [&](BufferReader& reader, const std::string& categoryName, uint32_t index) {
-		ParserLog::tracef("--- Parsing %s [%u] at 0x%08zX ---\n", categoryName.c_str(), index, reader.offset);
-
-		ParserLog::tracef("Ready for read string 0x%08zX\n", reader.offset);
-		std::string subModuleName;
-		if (m_format <= 26) {
-			subModuleName = reader.readString();
-			ParserLog::tracef("  -> SubModule Name (Header): %s\n", subModuleName.c_str());
-		}
-		ParserLog::tracef("Ready for join 0x%08zX\n", reader.offset);
-		// 1. 解析动画
-		std::vector<uint8_t> anim;
-		bool hasSubAnim = reader.readVarint();
-		if (hasSubAnim)
-		{
-			anim = ParseAnimations(reader);
-		}
-
-		// 子模型Controller
-		bool hasSubController = reader.readVarint();
-		std::vector<std::pair<std::string, std::vector<uint8_t>>> subTextureFiles;
-		std::vector<uint8_t> basicTexture, subController;
-		if (hasSubController)
-		{
-			std::string controllerHash = reader.readString();
-			// Single Controller
-			subController = ParseAnimationControllers(reader);
-		}
-
-		// 2. 解析基础 UV 纹理
-		basicTexture = ParseSpecialImage(reader);
-		uint32_t uv_w = reader.readVarint();
-		uint32_t uv_h = reader.readVarint();
-		uint32_t uv_format = reader.readVarint();
-		uint32_t uv_frames = reader.readVarint();
-
-		// 子纹理大小
-
-		uint32_t subTextureSize = reader.readVarint();
-		for (uint32_t i = 0; i < subTextureSize; i++) {
-			uint32_t specular_type = reader.readVarint(); // 1为NORMAL，2为高光(spec)
-			auto basicSubTexture = ParseSpecialImage(reader);
-			if (specular_type == 1)
-			{
-				subTextureFiles.push_back({ "normal", basicSubTexture });
+	auto& project = m_project;
+	parseCommonAssets(reader);
+	auto group = [&](std::vector<Replacement>& items) {
+		auto parseItem = [&](std::string name) {
+			auto& item = items.emplace_back();
+			item.key = std::move(name);
+			if (reader.readBool()) item.animation = parseAsset(reader, {}, &YSMParserV3::ParseAnimations);
+			if (m_format >= 22 && reader.readBool()) item.controller = parseAsset(reader, {}, &YSMParserV3::ParseAnimationControllers);
+			item.texture = parseTexture(reader, {});
+			item.model = parseAsset(reader, {}, &YSMParserV3::ParseModels);
+			if (m_format >= 27) {
+				for (auto n = reader.readCount(); n; --n) item.match.push_back(reader.readString());
 			}
-			else if (specular_type == 2)
-			{
-				subTextureFiles.push_back({ "specular", basicSubTexture });
-			}
-			else
-			{
-				throw ParserUnknownField();
-			}
-
-			uint32_t sp_w = reader.readVarint();
-			uint32_t sp_h = reader.readVarint();
-			uint32_t sp_format = reader.readVarint();
-			uint32_t sp_frames = reader.readVarint();
-		}
-
-
-		// 4. 解析几何模型
-		auto model = ParseModels(reader);
-
-		// 5. 解析实体尾部数据
-		if (m_format > 26) {
-			// 多种submodels处理
-			uint32_t subModels = reader.readVarint();
-			for (uint32_t j = 0; j < subModels; j++)
-			{
-				subModuleName = reader.readString();
-				ParserLog::tracef("  -> SubModule Name (Footer): %s\n", subModuleName.c_str());
-				if (subModuleName.find("minecraft:") != std::string::npos) subModuleName = subModuleName.substr(subModuleName.find(":") + 1);
-				m_subEntityCategories[subModuleName] = categoryName;
-				m_modelFiles.push_back({ subModuleName, model });
-				for (auto& item : subTextureFiles) {
-					m_textureFiles.push_back({ subModuleName + "_" + item.first, item.second });
-				}
-				m_textureFiles.push_back({ subModuleName, basicTexture });
-				if (hasSubAnim)
-				{
-					m_animationFiles.push_back({ categoryName + "/" + subModuleName, anim });
-				}
-				if (hasSubController)
-				{
-					m_animControllerFiles.push_back({ categoryName + "/" + subModuleName, subController });
-				}
-				
-			}
-			return;
-		}
-		if (subModuleName.find("minecraft:") != std::string::npos) subModuleName = subModuleName.substr(subModuleName.find(":") + 1);
-		m_subEntityCategories[subModuleName] = categoryName;
-		m_modelFiles.push_back({ subModuleName, model });
-		for (auto& item : subTextureFiles) {
-			m_textureFiles.push_back({ subModuleName + "_" + item.first, item.second });
-		}
-		m_textureFiles.push_back({ subModuleName, basicTexture });
-		if (hasSubAnim)
-		{
-			m_animationFiles.push_back({ categoryName + "/" + subModuleName, anim });
-		}
-		if (hasSubController)
-		{
-			m_animControllerFiles.push_back({ categoryName + "/" + subModuleName, subController });
-		}
-
 		};
-
-	// 2. 开始执行结构化读取
-
-	if (m_format < 26) {
-		// <=26 版本只存在一种 SubEntity
-		uint32_t subEntitySize = reader.readVarint();
-		ParserLog::tracef("\nTotal SubEntities: %u\n", subEntitySize);
-		for (uint32_t i = 0; i < subEntitySize; i++) {
-			parseSubEntity(reader, "SubEntity", i);
-		}
-		uint32_t footerFlag = reader.readVarint(); // 通常是 0x01
-	}
-	else {
-		{
-			// 读取载具 (Vehicles)
-			uint32_t vehiclesSize = reader.readVarint();
-			ParserLog::tracef("\nTotal Vehicles: %u\n", vehiclesSize);
-			for (uint32_t i = 0; i < vehiclesSize; i++) {
-				parseSubEntity(reader, "vehicle", i);
-			}
-		}
-
-		{
-			// 读取投掷物/弹射物 (Projectiles)
-			uint32_t projectileSize = reader.readVarint();
-			ParserLog::tracef("\nTotal Projectiles: %u\n", projectileSize);
-			for (uint32_t i = 0; i < projectileSize; i++) {
-				parseSubEntity(reader, "projectiles", i);
-			}
-		}
-	}
-
-	if (reader.readVarint() == 0) {
-		ParseYSMJson(reader);
-		return;
-	}
-
-	// animations
-	uint32_t cnt = reader.readVarint();
-	for (uint32_t i = 0; i < cnt; i++)
-	{
-		uint32_t modelId = reader.readVarint();
-		auto anim = ParseAnimations(reader);
-		m_animationFiles.push_back({ GetAnimationModelName(modelId, true), anim });
-	}
-
-	// animations-controller
-	uint32_t animControllerCount = reader.readVarint();
-	for (uint32_t i = 0; i < animControllerCount; i++)
-	{
-		// 全局控制器的名称和 hash
-		std::string controllerName;
-		std::string hash;
-		if (m_format <= 15) {
-			controllerName = "controller";
-			reader.readVarint();
-		}
+		if (m_format < 27) readNamed(reader, parseItem);
 		else {
-			controllerName = reader.readString();
-			hash = reader.readString();
+			for (auto n = reader.readCount(); n; --n) parseItem({});
 		}
-		auto animController = ParseAnimationControllers(reader);
-		m_animControllerFiles.push_back({ controllerName, animController });
+	};
+	if (m_format >= 27) {
+		group(project.vehicles);
+		group(project.projectiles);
+	} else {
+		group(project.projectiles);
+		if (m_format >= 21) group(project.vehicles);
 	}
+	project.hasPlayer = reader.readBool();
+	if (!project.hasPlayer) return;
+	readSlots(reader, 13, [&](uint32_t id) {
+		if (id == 5) throw ParserUnknownField();
+		project.animations.push_back(parseAsset(reader, animationSlots[id], &YSMParserV3::ParseAnimations));
+	});
+	readNamed(reader, [&](std::string name) {
+		project.controllers.push_back(parseAsset(reader, std::move(name), &YSMParserV3::ParseAnimationControllers));
+	});
+	readNamed(reader, [&](std::string name) { project.textures.push_back(parseTexture(reader, std::move(name))); });
+	readSlots(reader, 2, [&](uint32_t id) {
+		project.models.push_back(parseAsset(reader, modelSlots[id], &YSMParserV3::ParseModels));
+	});
+}
 
-	// Textures
-	ParseTextureFiles(reader);
-
-	uint32_t modelSize = reader.readVarint();
-	for (uint32_t i = 0; i < modelSize; i++) {
-		uint32_t modelId = reader.readVarint();
-		auto model = ParseModels(reader);
-		std::string modelName;
-		if (modelId == 1) modelName = "main";
-		else if (modelId == 2) modelName = "arm";
-		else throw ParserUnknownField();
-		m_modelFiles.push_back({ modelName, model });
+void YSMParserV3::ParseYSMJson(BufferReader& reader) {
+	auto& project = m_project;
+	project.hash = reader.readStringBytes();
+	if (project.hash.size() != 32 || project.hash.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+		throw std::runtime_error("Invalid model hash");
+	const bool hasInfo = m_format >= 19 || (m_format >= 2 && reader.readBool());
+	if (hasInfo) {
+		auto& root = project.manifest;
+		root["spec"] = 2;
+		if (reader.readBool()) {
+			auto& metadata = root["metadata"];
+			metadata["name"] = reader.readString();
+			metadata["tips"] = reader.readString();
+			metadata["license"]["type"] = reader.readString();
+			metadata["license"]["desc"] = reader.readString();
+			for (auto n = reader.readCount(4); n; --n) {
+				Json author;
+				author["name"] = reader.readString();
+				author["role"] = reader.readString();
+				auto contacts = readPairs(reader);
+				if (!contacts.empty()) author["contact"] = std::move(contacts);
+				author["comment"] = reader.readString();
+				metadata["authors"].push_back(std::move(author));
+			}
+			auto links = readPairs(reader);
+			if (!links.empty()) metadata["link"] = std::move(links);
+		}
+		auto& props = root["properties"];
+		props["height_scale"] = reader.readFloat();
+		props["width_scale"] = reader.readFloat();
+		auto extras = readPairs(reader);
+		if (!extras.empty()) props["extra_animation"] = std::move(extras);
+		if (m_format >= 12) {
+			for (auto n = reader.readCount(); n; --n) {
+				Json button;
+				button["id"] = reader.readString();
+				button["name"] = reader.readString();
+				if (auto sound = reader.readString(); !sound.empty()) button["sound"] = std::move(sound);
+				for (auto count = reader.readCount(); count; --count) {
+					Json form;
+					for (const char* key : { "type", "title", "description", "value" }) form[key] = reader.readString();
+					const auto step = reader.readFloat();
+					const auto min = reader.readFloat();
+					const auto max = reader.readFloat();
+					if (form["type"] == "range" || step != 1 || min != 0 || max != 100) {
+						form["step"] = step;
+						form["min"] = min;
+						form["max"] = max;
+					}
+					auto labels = readPairs(reader);
+					if (!labels.empty()) form["labels"] = std::move(labels);
+					button["config_forms"].push_back(std::move(form));
+				}
+				props["extra_animation_buttons"].push_back(std::move(button));
+			}
+			for (auto n = reader.readCount(); n; --n) {
+				Json group;
+				group["id"] = reader.readString();
+				group["extra_animation"] = readPairs(reader);
+				props["extra_animation_classify"].push_back(std::move(group));
+			}
+		}
+		for (const char* key : { "default_texture", "preview_animation" }) {
+			if (auto value = reader.readString(); !value.empty()) props[key] = std::move(value);
+		}
+		props["free"] = reader.readBool();
+		if (m_format >= 8) props["render_layers_first"] = reader.readBool();
+		if (m_format >= 13) props["force_culling"] = reader.readBool();
+		if (m_format >= 14) props["disable_preview_rotation"] = reader.readBool();
+		if (m_format >= 17) props["gui_no_lighting"] = reader.readBool();
+		if (m_format >= 32) props["merge_multiline_expr"] = reader.readBool();
+		if (m_format >= 20) {
+			for (const char* key : { "gui_foreground", "gui_background" }) {
+				if (auto value = reader.readString(); !value.empty()) props[key] = std::move(value);
+			}
+		}
+		if (m_format >= 19) parseImages(reader, project.avatars);
+		if (m_format >= 20) parseImages(reader, project.backgrounds);
+		if (m_format >= 27) {
+			project.originVersion = reader.readU32();
+			props["origin_ver"] = std::to_string(project.originVersion ? project.originVersion : m_format);
+		}
+		clean_json_floats(props);
 	}
-	ParserLog::tracef("finish models: 0x%08zX\n", reader.offset);
+	if (m_format >= 6 && reader.readBool()) {
+		project.exportInfo["random"] = reader.readString();
+		project.exportInfo["timestamp"] = reader.readVarint();
+		project.exportInfo["extra"] = reader.readString();
+	}
+	if (m_format >= 19) project.orderInfo = reader.readString();
+}
 
+void YSMParserV3::deserialize(const uint8_t* bufferData, size_t size) {
+	BufferReader reader{ bufferData, size };
+	m_files.clear();
+	m_project = {};
+	m_format = reader.readDword();
+	if (m_format < 1 || m_format > 32) throw ParserUnSupportVersionException();
+	ParserLog::info("format " + std::to_string(m_format));
+	if (m_format < 19) deserializeLegacy(reader);
+	else deserializeModern(reader);
 	ParseYSMJson(reader);
+	if (!reader.isEOF()) throw std::runtime_error("Unexpected trailing data at byte " + std::to_string(reader.offset));
+	buildProject();
 }
-
-// 辅助函数：将单个十六进制字符转换为对应的 0-15 的整数值
-constexpr uint8_t hexCharToValue(char c) {
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	throw std::invalid_argument(std::string("Invalid hex character: ") + c);
-}
-
-// 主函数：将十六进制字符串转换为字节数组
-static std::vector<uint8_t> hexStrToBytes(std::string_view hex) {
-	// 十六进制字符串的长度必须是偶数，因为两个字符表示一个字节
-	if (hex.length() % 2 != 0) {
-		throw std::invalid_argument("Hex string length must be even");
-	}
-
-	std::vector<uint8_t> bytes;
-	// 预分配内存，避免频繁的动态扩容
-	bytes.reserve(hex.length() / 2);
-
-	for (size_t i = 0; i < hex.length(); i += 2) {
-		// 提取高位(high nibble)和低位(low nibble)
-		uint8_t high = hexCharToValue(hex[i]);
-		uint8_t low = hexCharToValue(hex[i + 1]);
-
-		// 组合成一个完整的字节并存入 vector
-		bytes.push_back((high << 4) | low);
-	}
-
-	return bytes;
-}
-
 
 void YSMParserV3::parse()
 {
 	using namespace MemoryUtils;
 	static std::once_flag fpng_init_flag;
-	m_binaryData.clear();
+	std::call_once(fpng_init_flag, [] { fpng::fpng_init(); });
 	auto ip = m_buffer.get();
-	std::string header = ip;
-
-	std::call_once(fpng_init_flag, []() {
-		fpng::fpng_init();
-		});
-
-	// Parse Header
-	try {
-		m_format = extractFormatFromHeader(header);
-	}
-	catch (const std::exception& e) {
-		ParserLog::trace_stream() << "Parse Failed: " << e.what() << std::endl;
+	if (!ip || m_size < 78 || m_size > (66u << 20) || std::memcmp(ip, "\xef\xbb\xbfYSGP", 7) != 0)
 		throw ParserInvalidFileFormatException();
-	}
-
-
-	// Size < mininal_header + len(dyKey + iv + fileHash)
-	if (m_size < 8 + 24 + 32 + 8) throw ParserInvalidFileFormatException();
-
+	const auto end = ip + std::min<size_t>(m_size - 64 - 4 - 2, (16u << 20) + 1);
+	const auto terminator = std::find(ip + 7, end, '\0');
+	if (terminator == end || static_cast<size_t>(ip + m_size - 64 - (terminator + 1)) < 4)
+		throw ParserInvalidFileFormatException();
 	// Read Key, IV and FileHash from the end of the file
 	char* ptrFileTail = ip + m_size - 64;
 	static_assert(sizeof(m_key) + sizeof(m_iv) + sizeof(m_fileHash) == 64, "Tail data size mismatch");
@@ -2845,7 +1858,7 @@ void YSMParserV3::parse()
 	m_fileHash = readLE<uint64_t>(ptrFileTail, 0);
 
 	// Parse binaryData
-	char* ptrBinaryData = ip + header.size() + 1;
+	char* ptrBinaryData = terminator + 1;
 	uint32_t crypto = readLE<uint32_t>(ptrBinaryData, 0);
 	if (crypto != 3) throw ParserInvalidFileFormatException();
 	ptrBinaryData += sizeof(uint32_t);
@@ -2861,6 +1874,7 @@ void YSMParserV3::parse()
 	m_binaryData.assign(ptrBinaryData, ip + m_size - 64);
 
 	// Decrypt BinaryData
+	if (m_binaryData.empty()) throw ParserCorruptedDataException();
 	std::vector<uint8_t> chacha_decrypted = CryptoUtils::ModifiedChaChaDecrypt(m_binaryData, m_key.data(), m_iv.data(), SEED_RES_VERIFICATION);
 	std::vector<uint8_t> xorred_data = CryptoUtils::MT19937Xor_Decrypt(chacha_decrypted, m_key.data(), m_iv.data());
 
@@ -2868,7 +1882,7 @@ void YSMParserV3::parse()
 	// First two bytes is Nonce length
 	uint16_t n = static_cast<uint16_t>(xorred_data[0]) | (static_cast<uint16_t>(xorred_data[1]) << 8);
 	n &= 0x3ff;
-	// Next Sequence is trueData
+	if (n + 2u >= xorred_data.size()) throw ParserCorruptedDataException();
 	m_decrypted.assign(xorred_data.begin() + 2 + n, xorred_data.end());
 
 	// m_decrypted need to be decompressed by ZSTD.
@@ -2878,10 +1892,6 @@ void YSMParserV3::parse()
 
 
 	// Start Parse Files
-	ParserLog::trace_stream() << "Start Parse Files (format = " << m_format << ")\n";
-	ParserLog::info("format " + std::to_string(m_format));
-	size_t offset = 0;
-
 	deserialize(m_decompressed.data(), m_decompressed.size());
 }
 
@@ -2908,72 +1918,195 @@ static void saveFile(const std::filesystem::path& filePath, const std::vector<ui
 	}
 }
 
+namespace {
+std::string foldPath(std::string value) {
+	for (auto& c : value) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+	return value;
+}
+
+std::string resourcePath(std::string folder, std::string name, const std::string& extension, bool flat) {
+	std::replace(name.begin(), name.end(), '\\', '/');
+	if (name.starts_with('/') || (name.size() >= 2 && name[1] == ':')) throw ParserPathNotSupported();
+	if (flat) folder.clear();
+	else if (!folder.empty()) {
+		folder += '/';
+		if (foldPath(name).starts_with(folder)) name.erase(0, folder.size());
+	}
+	std::string path = folder;
+	size_t start = 0;
+	for (;;) {
+		auto end = name.find('/', start);
+		auto part = name.substr(start, end - start);
+		if (part == "..") throw ParserPathNotSupported();
+		if (end == std::string::npos) {
+			if (foldPath(part).ends_with(extension)) part.resize(part.size() - extension.size());
+			return path + sanitizeWindowsFilename(part) + extension;
+		}
+		if (!flat && !part.empty() && part != ".") path += sanitizeWindowsFilename(part) + '/';
+		start = end + 1;
+	}
+}
+
+std::string printableHash(const std::string& bytes) {
+	if (bytes.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) return bytes;
+	constexpr char digits[] = "0123456789abcdef";
+	std::string text;
+	for (const unsigned char byte : bytes) {
+		text += digits[byte >> 4];
+		text += digits[byte & 15];
+	}
+	return text;
+}
+}
+
+void YSMParserV3::buildProject() {
+	auto& project = m_project;
+	const bool flat = project.manifest.is_null();
+	const bool useProjectileJson = m_format >= 26;
+	const auto canonicalEntityKey = [](std::string key) {
+		if (key.find(':') != std::string::npos) return key;
+		static const std::unordered_set<std::string> vanilla = {
+			"arrow", "trident", "fishing_bobber", "firework_rocket", "snowball", "egg", "potion",
+			"boat", "chest_boat", "minecart", "chest_minecart", "horse"
+		};
+		return vanilla.contains(key) ? "minecraft:" + key : key;
+	};
+	Json& root = flat ? project.legacyInfo : project.manifest;
+	if (root.is_null()) root = Json::object();
+	Json files = Json::object();
+	Json source = { { "format", m_format }, { "hash", project.hash } };
+	if (!project.exportInfo.is_null()) source["export_info"] = project.exportInfo;
+	if (!project.orderInfo.empty()) source["order_info"] = project.orderInfo;
+	std::unordered_set<std::string> paths = { "ysm.json", "info.json" };
+	auto add = [&](Asset& file, const std::string& folder, const std::string& name, const std::string& extension) {
+		const auto base = resourcePath(folder, name, extension, flat);
+		std::string path = base;
+		for (unsigned i = 2; !paths.insert(foldPath(path)).second; ++i)
+			path = base.substr(0, base.size() - extension.size()) + "_" + std::to_string(i) + extension;
+		if (!file.hash.empty()) source["source_hashes"][path] = printableHash(file.hash);
+		m_files.emplace_back(path, std::move(file.data));
+		return path;
+	};
+	auto addImage = [&](Image& image, const std::string& folder, std::string name) {
+		static constexpr const char* extensions[] = { "", ".png", ".png", ".jpg", ".webp", ".avif" };
+		if (image.encoding == 1) {
+			Bytes png;
+			if (!fpng::fpng_encode_image_to_memory(image.data.data(), image.width, image.height, 4, png))
+				throw std::runtime_error("Could not encode RGBA image " + name);
+			image.data = std::move(png);
+		}
+		const auto dot = name.find_last_of('.');
+		if (dot != std::string::npos) {
+			const auto ext = foldPath(name.substr(dot));
+			if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".avif") name.resize(dot);
+		}
+		return add(image, folder, name, extensions[image.encoding]);
+	};
+	auto addTexture = [&](Texture& texture, const std::string& stem, bool player) -> Json {
+		auto uv = addImage(texture.uv, "textures", stem);
+		if (!player && !texture.normal && !texture.specular) return uv;
+		Json result = { { "uv", uv } };
+		if (texture.normal) result["normal"] = addImage(*texture.normal, "textures", stem + "_normal");
+		if (texture.specular) result["specular"] = addImage(*texture.specular, "textures", stem + "_specular");
+		return result;
+	};
+	auto addReplacement = [&](Replacement& item, std::string stem) {
+		Json entry = Json::object();
+		if (m_format >= 27) entry["match"] = item.match;
+		if (item.model) entry["model"] = add(*item.model, "models", stem, ".json");
+		if (item.animation) entry["animation"] = add(*item.animation, "animations", stem, ".animation.json");
+		if (item.controller) entry["controller"] = add(*item.controller, "controller", stem, ".json");
+		if (item.texture) entry["texture"] = addTexture(*item.texture, stem, false);
+		return entry;
+	};
+	if (project.hasPlayer) {
+		Json player = Json::object();
+		for (auto& file : project.models) player["model"][file.name] = add(file, "models", file.name, ".json");
+		for (auto& file : project.animations) {
+			std::string key = file.name;
+			if (m_format >= 27) {
+				if (key == "fp_arm") key = "fp.arm";
+				if (key == "immersive_melodies") key = "im";
+				if (key == "irons_spell_books") key = "iss";
+			}
+			player["animation"][key] = add(file, "animations", key, ".animation.json");
+		}
+		for (auto& file : project.controllers)
+			player["animation_controllers"].push_back(add(file, "controller", file.name, ".json"));
+		for (auto& texture : project.textures) {
+			auto entry = addTexture(texture, texture.uv.name, true);
+			if (!flat && root["properties"].value("default_texture", "") == texture.uv.name) {
+				const auto path = entry["uv"].get<std::string>();
+				const auto start = path.find_last_of('/') + 1;
+				root["properties"]["default_texture"] = path.substr(start, path.find_last_of('.') - start);
+			}
+			player["texture"].push_back(std::move(entry));
+		}
+		files["player"] = std::move(player);
+	}
+	if (project.arrow.model || project.arrow.animation || project.arrow.texture)
+		files["arrow"] = addReplacement(project.arrow, "arrow");
+	auto addGroup = [&](const std::string& category, std::vector<Replacement>& group) {
+		std::unordered_map<std::string, std::string> normalizedNames;
+		for (auto& item : group) {
+			const auto rawName = m_format < 27 ? item.key : item.match.empty() ? "unmatched" : item.match.front();
+			const auto jsonName = useProjectileJson && m_format < 27 ? canonicalEntityKey(rawName) : rawName;
+			if (m_format == 26) {
+				const auto [it, inserted] = normalizedNames.emplace(jsonName, rawName);
+				if (!inserted) {
+					throw std::runtime_error("Format 26 " + category + " key collision: '" +
+						it->second + "' and '" + rawName + "' both restore to '" + jsonName + "'");
+				}
+			}
+			const auto stem = category + "/" + sanitizeWindowsFilename(jsonName);
+			auto entry = addReplacement(item, stem);
+			if (category == "projectiles" && !useProjectileJson && m_format < 27) {
+				if (rawName == "arrow" || rawName == "minecraft:arrow") files["arrow"] = std::move(entry);
+				else files["SubEntity"][rawName] = std::move(entry);
+			}
+			else if (m_format < 27) files[category][jsonName] = std::move(entry);
+			else files[category].push_back(std::move(entry));
+		}
+	};
+	addGroup("projectiles", project.projectiles);
+	addGroup("vehicles", project.vehicles);
+	for (auto& file : project.sounds) add(file, "sounds", file.name, ".ogg");
+	for (auto& file : project.functions) add(file, "functions", file.name, ".molang");
+	for (auto& file : project.languages) add(file, "lang", file.name, ".json");
+	std::unordered_set<std::size_t> linkedAuthors;
+	for (auto& avatar : project.avatars) {
+		const auto path = addImage(avatar, "avatar", sanitizeWindowsFilename(avatar.name));
+		bool linked = false;
+		if (root.contains("metadata") && root["metadata"].contains("authors")) {
+			auto& authors = root["metadata"]["authors"];
+			for (std::size_t index = 0; index < authors.size(); ++index) {
+				if (!linkedAuthors.contains(index) && authors[index].value("name", "") == avatar.name) {
+					authors[index]["avatar"] = path;
+					linkedAuthors.insert(index);
+					linked = true;
+					break;
+				}
+			}
+		}
+		if (!linked) source["avatars"][path] = path;
+	}
+	for (auto& image : project.backgrounds) {
+		auto& props = root["properties"];
+		const bool gui = image.name == "gui_foreground" || image.name == "gui_background";
+		const auto original = gui ? props.value(image.name, "") : std::string{};
+		const auto path = original.empty() ? addImage(image, "background", sanitizeWindowsFilename(image.name))
+			: addImage(image, "", original);
+		if (gui) props[image.name] = path;
+	}
+	if (flat) source["files"] = std::move(files);
+	else root["files"] = std::move(files);
+	root["_ysm"] = std::move(source);
+	m_files.emplace_back(flat ? "info.json" : "ysm.json", jsonBytes(root, isFormatJson()));
+}
+
 YSMParser::ExportedFiles YSMParserV3::exportFiles()
 {
-	namespace fs = std::filesystem;
-	const bool useLegacyRootLayout = m_ysmJsonFile.empty();
-
-	ExportedFiles files;
-	std::unordered_map<std::string, size_t> indices;
-	auto add = [&](fs::path relativePath, const std::vector<uint8_t>& data) {
-		if (useLegacyRootLayout) {
-			relativePath = relativePath.filename();
-		}
-		const auto text = relativePath.generic_u8string();
-		std::string key(text.begin(), text.end());
-		if (const auto it = indices.find(key); it != indices.end()) {
-			files[it->second].second = data;
-			return;
-		}
-		indices.emplace(key, files.size());
-		files.emplace_back(std::move(key), data);
-		};
-
-	if (useLegacyRootLayout) {
-		if (!m_infoJsonFile.empty()) {
-			add("info.json", m_infoJsonFile);
-		}
-	}
-	else {
-		add("ysm.json", m_ysmJsonFile);
-	}
-
-	auto addMapped = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& items, const fs::path& defaultFolder, const std::string& extension) {
-		for (const auto& item : items) {
-			std::string rawPath = item.first;
-			if (!rawPath.ends_with(extension)) {
-				rawPath += extension;
-			}
-			fs::path p(PathUtils::utf8_to_path(rawPath));
-			std::string safeFilename = sanitizeWindowsFilename(PathUtils::path_to_utf8(p.filename()));
-			add(defaultFolder / (p.parent_path() / PathUtils::utf8_to_path(safeFilename)), item.second);
-		}
-		};
-
-	addMapped(m_soundFiles, "sounds", ".ogg");
-	addMapped(m_functionFiles, "functions", ".molang");
-	addMapped(m_languageFiles, "lang", ".json");
-	addMapped(m_animControllerFiles, "controller", ".json");
-	addMapped(m_modelFiles, "models", ".json");
-	addMapped(m_animationFiles, "animations", ".animation.json");
-	addMapped(m_textureFiles, "textures", ".png");
-	addMapped(m_specialImageFiles, "textures", ".png");
-
-	for (const auto& [name, data] : m_avatarFiles) {
-		add(fs::path("avatar") / PathUtils::utf8_to_path(sanitizeWindowsFilename(name + ".png")), data);
-	}
-
-	for (const auto& item : m_backgroundFiles) {
-		std::string relativePath = item.first;
-		if (!PathUtils::utf8_to_path(relativePath).has_extension()) {
-			relativePath += ".png";
-		}
-		fs::path p(PathUtils::utf8_to_path(relativePath));
-		std::string safeFilename = sanitizeWindowsFilename(PathUtils::path_to_utf8(p.filename()));
-		add(p.parent_path() / PathUtils::utf8_to_path(safeFilename), item.second);
-	}
-
-	return files;
+	return m_files;
 }
 
 void YSMParserV3::saveToDirectory(std::string output_directory)
@@ -2990,7 +2123,7 @@ void YSMParserV3::saveToDirectory(std::string output_directory)
 		saveFile(dirPath / "_debug_m_binaryData.bin", m_binaryData);
 	}
 
-	for (const auto& [relativePath, data] : exportFiles()) {
+	for (const auto& [relativePath, data] : m_files) {
 		saveFile(dirPath / PathUtils::utf8_to_path(relativePath), data);
 	}
 }
