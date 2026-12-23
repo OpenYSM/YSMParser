@@ -1001,7 +1001,9 @@ json YSMParserV4::convertProperties(const Proto::Message& info, const Proto::Mes
 			formJson["title"] = form.string(2);
 			formJson["description"] = form.string(3);
 			const std::string write = program(form.message(9), Molang::Style::Instructions);
-			formJson["value"] = write == "return;" ? std::string("0") : program(form.message(4), Molang::Style::Expression);
+			// Action-only radio forms have an empty `value` (write program is a bare `return;`).
+			// Emitting "0" makes the compiler treat `value` as an assignment target and degrade labels.
+			formJson["value"] = write == "return;" ? std::string() : program(form.message(4), Molang::Style::Expression);
 			formJson["step"] = jsonFloat(cleanNumber(form.f32(5)));
 			formJson["min"] = jsonFloat(cleanNumber(form.f32(6)));
 			formJson["max"] = jsonFloat(cleanNumber(form.f32(7)));
