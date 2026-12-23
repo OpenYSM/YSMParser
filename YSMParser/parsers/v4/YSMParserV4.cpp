@@ -856,6 +856,11 @@ std::string YSMParserV4::writeImage(const std::vector<uint8_t>& data, std::strin
 			return addFile(basePath + ".png", encodePng(pixels.data(), w, h));
 		}
 		if (format == "WEBP") {
+			// Preserve author avatars byte-for-byte. Decoding WEBP to PNG here makes
+			// MxcCompile re-encode the avatar as AVIF, losing the original lossy bytes.
+			if (basePath.rfind("avatar/", 0) == 0) {
+				return addFile(basePath + ".webp", data);
+			}
 			int w = 0;
 			int h = 0;
 			uint8_t* pixels = WebPDecodeRGBA(data.data(), data.size(), &w, &h);
