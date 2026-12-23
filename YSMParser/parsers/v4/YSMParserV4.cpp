@@ -247,6 +247,418 @@ private:
 	std::set<std::string>& m_warnings;
 };
 
+bool hasVarintField(const Proto::Message& message, uint32_t number) {
+	const auto* field = message.find(number);
+	return field != nullptr && field->type == Proto::WireType::Varint;
+}
+
+bool hasFloatField(const Proto::Message& message, uint32_t number) {
+	const auto* field = message.find(number);
+	return field != nullptr && field->type == Proto::WireType::Fixed32;
+}
+
+bool hasMessageField(const Proto::Message& message, uint32_t number) {
+	const auto* field = message.find(number);
+	return field != nullptr && field->type == Proto::WireType::Bytes;
+}
+
+json rotationJson(const Proto::Message& rotation) {
+	json result = json::array();
+	for (uint32_t axis = 1; axis <= 4; ++axis) {
+		result.push_back(hasFloatField(rotation, axis) ? jsonFloat(rotation.f32(axis)) : json(axis == 4 ? 1 : 0));
+	}
+	return result;
+}
+
+class PhysicsRestorer {
+public:
+	PhysicsRestorer(const Proto::Message& model, std::set<std::string>& warnings)
+		: m_warnings(warnings), m_program(warnings) {
+		const auto sources = model.messages(5);
+		for (size_t i = 0; i < sources.size(); ++i) {
+			const auto& source = sources[i];
+			if (source.has(4)) {
+				m_warnings.insert("Physics max_pull_frequency_hz is not represented in raw physics JSON");
+			}
+			const std::string text = m_program(source.message(1), Molang::Style::Expression);
+			for (const auto& target : source.messages(3)) {
+				const int kind = static_cast<int>(target.varint(1));
+				const int index = target.has(2) ? static_cast<int>(target.varint(2)) : -1;
+				const int field = static_cast<int>(target.varint(3));
+				const int axis = target.has(4) ? static_cast<int>(target.varint(4)) : -1;
+				if (target.has(5)) {
+					m_warnings.insert("Physics source curve base is not represented in raw physics JSON");
+				}
+				m_sources[slotKey(kind, index, field, axis)] = SourceSlot{ text, static_cast<int>(i) };
+			}
+		}
+	}
+
+	json convert(const Proto::Message& model) const {
+		json result = json::object();
+		if (hasMessageField(model, 1)) {
+			result["gravity"] = vectorValue(1, -1, 2, model.message(1));
+		}
+		json bodies = json::array();
+		const auto rigidBodies = model.messages(2);
+		for (size_t i = 0; i < rigidBodies.size(); ++i) {
+			bodies.push_back(convertBody(rigidBodies[i], static_cast<int>(i)));
+		}
+		if (!bodies.empty()) {
+			result["rigid_bodies"] = std::move(bodies);
+		}
+		json joints = json::array();
+		const auto modelJoints = model.messages(3);
+		for (size_t i = 0; i < modelJoints.size(); ++i) {
+			joints.push_back(convertJoint(modelJoints[i], static_cast<int>(i)));
+		}
+		if (!joints.empty()) {
+			result["joints"] = std::move(joints);
+		}
+		json distances = json::array();
+		const auto distanceJoints = model.messages(4);
+		for (size_t i = 0; i < distanceJoints.size(); ++i) {
+			distances.push_back(convertDistanceJoint(distanceJoints[i], static_cast<int>(i)));
+		}
+		if (!distances.empty()) {
+			result["distance_joints"] = std::move(distances);
+		}
+		return result;
+	}
+
+private:
+	struct SourceSlot {
+		std::string text;
+		int sourceIndex = -1;
+	};
+
+	static std::string slotKey(int kind, int index, int field, int axis) {
+		return std::to_string(kind) + ":" + std::to_string(index) + ":" + std::to_string(field) + ":" + std::to_string(axis);
+	}
+
+	const SourceSlot* findSource(int kind, int index, int field, int axis = -1) const {
+		const auto found = m_sources.find(slotKey(kind, index, field, axis));
+		return found == m_sources.end() ? nullptr : &found->second;
+	}
+
+	static std::string modeName(uint64_t mode) {
+		switch (mode) {
+		case 0: return "MODE_0_BONE";
+		case 1: return "MODE_1_PHYSICS";
+		case 2: return "MODE_2_PHYSICS_BONE";
+		default: return std::to_string(mode);
+		}
+	}
+
+	static std::string poseName(uint64_t pose) {
+		return pose == 1 ? "ANIMATION" : "REST_POSE";
+	}
+
+	static json jsonDegrees(float radians) {
+		return jsonFloat(static_cast<float>(static_cast<double>(radians) * 180.0 / M_PI));
+	}
+
+	void putScalar(json& out, const char* key, int kind, int index, int quantity,
+		const Proto::Message& owner, uint32_t field) const {
+		if (const auto* source = findSource(kind, index, quantity)) {
+			out[key] = source->text;
+		}
+		else if (hasFloatField(owner, field)) {
+			out[key] = jsonFloat(owner.f32(field));
+		}
+	}
+
+	void putBoolScalar(json& out, const char* key, int kind, int index, int quantity,
+		const Proto::Message& owner, uint32_t field) const {
+		if (const auto* source = findSource(kind, index, quantity)) {
+			out[key] = source->text;
+		}
+		else if (hasVarintField(owner, field)) {
+			out[key] = owner.boolean(field);
+		}
+	}
+
+	void putAngle(json& out, const char* key, int index, int quantity,
+		const Proto::Message& owner, uint32_t field) const {
+		if (const auto* source = findSource(3, index, quantity)) {
+			out[key] = source->text;
+		}
+		else if (hasFloatField(owner, field)) {
+			out[key] = jsonDegrees(owner.f32(field));
+		}
+	}
+
+	json vectorValue(int kind, int index, int quantity, const Proto::Message& vector) const {
+		json result = json::array();
+		for (int axis = 0; axis < 3; ++axis) {
+			if (const auto* source = findSource(kind, index, quantity, axis)) {
+				result.push_back(source->text);
+			}
+			else if (hasFloatField(vector, static_cast<uint32_t>(axis + 1))) {
+				result.push_back(jsonFloat(vector.f32(static_cast<uint32_t>(axis + 1))));
+			}
+			else {
+				result.push_back(0);
+			}
+		}
+		return result;
+	}
+
+	static json completeVector(const Proto::Message& vector) {
+		json result = json::array();
+		for (uint32_t axis = 1; axis <= 3; ++axis) {
+			result.push_back(hasFloatField(vector, axis) ? jsonFloat(vector.f32(axis)) : json(0));
+		}
+		return result;
+	}
+
+	json dampingValue(int jointIndex, int quantity, const Proto::Message& damping) const {
+		const SourceSlot* first = nullptr;
+		bool sameSource = true;
+		for (int axis = 0; axis < 3; ++axis) {
+			const auto* source = findSource(3, jointIndex, quantity, axis);
+			if (source == nullptr) {
+				sameSource = false;
+				break;
+			}
+			if (axis == 0) {
+				first = source;
+			}
+			else if (source->sourceIndex != first->sourceIndex || source->text != first->text) {
+				sameSource = false;
+				break;
+			}
+		}
+		if (sameSource && first != nullptr) {
+			return first->text;
+		}
+		static const char* names[] = { "x", "y", "z" };
+		json result = json::object();
+		for (int axis = 0; axis < 3; ++axis) {
+			if (const auto* source = findSource(3, jointIndex, quantity, axis)) {
+				result[names[axis]] = source->text;
+			}
+			else if (hasFloatField(damping, static_cast<uint32_t>(axis + 1))) {
+				result[names[axis]] = jsonFloat(damping.f32(static_cast<uint32_t>(axis + 1)));
+			}
+		}
+		return result;
+	}
+
+	json convertBody(const Proto::Message& body, int bodyIndex) const {
+		json result = json::object();
+		if (hasMessageField(body, 1)) {
+			result["name"] = body.string(1);
+		}
+		result["mode"] = modeName(body.varint(2));
+		if (hasMessageField(body, 3)) {
+			result["bone"] = body.string(3);
+		}
+		putBoolScalar(result, "active", 2, bodyIndex, 1, body, 23);
+		putScalar(result, "gravity_scale", 2, bodyIndex, 3, body, 17);
+		putScalar(result, "gravity_falloff", 2, bodyIndex, 4, body, 18);
+		putScalar(result, "linear_damping", 2, bodyIndex, 5, body, 13);
+		putScalar(result, "angular_damping", 2, bodyIndex, 6, body, 14);
+		putScalar(result, "immobile", 2, bodyIndex, 7, body, 19);
+		putScalar(result, "friction", 2, bodyIndex, 8, body, 16);
+		putScalar(result, "restitution", 2, bodyIndex, 9, body, 15);
+
+		json shape = json::object();
+		if (hasMessageField(body, 5)) {
+			shape["type"] = "SPHERE";
+			const auto sphere = body.message(5);
+			putScalar(shape, "radius", 2, bodyIndex, 32, sphere, 1);
+		}
+		else if (hasMessageField(body, 6)) {
+			shape["type"] = "BOX";
+			const auto box = body.message(6);
+			if (hasMessageField(box, 1)) {
+				shape["half_extents"] = vectorValue(2, bodyIndex, 34, box.message(1));
+			}
+		}
+		else if (hasMessageField(body, 7)) {
+			shape["type"] = "CAPSULE";
+			const auto capsule = body.message(7);
+			putScalar(shape, "radius", 2, bodyIndex, 32, capsule, 1);
+			putScalar(shape, "half_height", 2, bodyIndex, 33, capsule, 2);
+		}
+		else {
+			shape["type"] = "NONE";
+		}
+		result["shape"] = std::move(shape);
+		if (hasMessageField(body, 8)) {
+			result["local_position"] = vectorValue(2, bodyIndex, 35, body.message(8));
+		}
+		if (hasMessageField(body, 9)) {
+			result["local_rotation"] = rotationJson(body.message(9));
+		}
+		if (hasVarintField(body, 10)) {
+			result["collision_group"] = body.varint(10);
+		}
+		if (hasVarintField(body, 11)) {
+			result["non_collision_mask"] = body.varint(11);
+		}
+		if (hasMessageField(body, 20)) {
+			result["immobile_ref_bone"] = body.string(20);
+		}
+		if (hasVarintField(body, 21)) {
+			result["disable_when_hidden"] = body.boolean(21);
+		}
+		if (hasVarintField(body, 22)) {
+			result["non_collision_set"] = body.varint(22);
+		}
+		putScalar(result, "mass", 2, bodyIndex, 36, body, 12);
+		if (hasFloatField(body, 24)) {
+			m_warnings.insert("Physics additional_inertia is not represented in raw physics JSON");
+		}
+		return result;
+	}
+
+	json convertJoint(const Proto::Message& joint, int jointIndex) const {
+		json result = json::object();
+		if (hasMessageField(joint, 1)) {
+			result["name"] = joint.string(1);
+		}
+		if (hasVarintField(joint, 2)) {
+			result["body_a"] = joint.varint(2);
+		}
+		if (hasVarintField(joint, 3)) {
+			result["body_b"] = joint.varint(3);
+		}
+		if (hasMessageField(joint, 4)) {
+			result["anchor_position"] = completeVector(joint.message(4));
+		}
+		if (hasMessageField(joint, 5)) {
+			result["anchor_rotation"] = rotationJson(joint.message(5));
+		}
+		if (hasMessageField(joint, 6)) {
+			result["translation_limit_min"] = completeVector(joint.message(6));
+		}
+		if (hasMessageField(joint, 7)) {
+			result["translation_limit_max"] = completeVector(joint.message(7));
+		}
+		if (hasMessageField(joint, 8)) {
+			const auto swing = joint.message(8);
+			json limit = json::object();
+			limit["type"] = "SWING_TWIST";
+			putAngle(limit, "twist_min", jointIndex, 37, swing, 1);
+			putAngle(limit, "twist_max", jointIndex, 38, swing, 2);
+			putAngle(limit, "swing_y_min", jointIndex, 39, swing, 3);
+			putAngle(limit, "swing_y_max", jointIndex, 40, swing, 4);
+			putAngle(limit, "swing_z_min", jointIndex, 41, swing, 5);
+			putAngle(limit, "swing_z_max", jointIndex, 42, swing, 6);
+			result["rotation_limit"] = std::move(limit);
+		}
+		else if (hasMessageField(joint, 9)) {
+			const auto cone = joint.message(9);
+			json limit = json::object();
+			limit["type"] = "CONE";
+			putAngle(limit, "twist_min", jointIndex, 37, cone, 1);
+			putAngle(limit, "twist_max", jointIndex, 38, cone, 2);
+			putAngle(limit, "cone_half_angle", jointIndex, 11, cone, 3);
+			result["rotation_limit"] = std::move(limit);
+		}
+		if (hasMessageField(joint, 10)) {
+			const auto stiffness = joint.message(10);
+			json spring = json::object();
+			spring["type"] = "STIFFNESS";
+			if (hasMessageField(stiffness, 1)) {
+				spring["linear_stiffness"] = vectorValue(3, jointIndex, 16, stiffness.message(1));
+			}
+			if (hasMessageField(stiffness, 2)) {
+				spring["angular_stiffness"] = vectorValue(3, jointIndex, 17, stiffness.message(2));
+			}
+			if (hasMessageField(stiffness, 3)) {
+				spring["linear_damping"] = dampingValue(jointIndex, 18, stiffness.message(3));
+			}
+			if (hasMessageField(stiffness, 4)) {
+				spring["angular_damping"] = dampingValue(jointIndex, 19, stiffness.message(4));
+			}
+			result["spring"] = std::move(spring);
+		}
+		else if (hasMessageField(joint, 11)) {
+			const auto frequency = joint.message(11);
+			json spring = json::object();
+			spring["type"] = "FREQUENCY";
+			if (hasMessageField(frequency, 1)) {
+				spring["linear_frequency_hz"] = vectorValue(3, jointIndex, 12, frequency.message(1));
+			}
+			if (hasMessageField(frequency, 2)) {
+				spring["angular_frequency_hz"] = vectorValue(3, jointIndex, 13, frequency.message(2));
+			}
+			if (hasMessageField(frequency, 3)) {
+				spring["linear_damping_ratio"] = vectorValue(3, jointIndex, 14, frequency.message(3));
+			}
+			if (hasMessageField(frequency, 4)) {
+				spring["angular_damping_ratio"] = vectorValue(3, jointIndex, 15, frequency.message(4));
+			}
+			result["spring"] = std::move(spring);
+		}
+		putBoolScalar(result, "active", 3, jointIndex, 1, joint, 14);
+		if (const auto* source = findSource(3, jointIndex, 10)) {
+			json targetPose = json::object();
+			targetPose["animation_if"] = source->text;
+			result["target_pose"] = std::move(targetPose);
+		}
+		else if (hasVarintField(joint, 12)) {
+			result["target_pose"] = poseName(joint.varint(12));
+		}
+		if (hasVarintField(joint, 13)) {
+			result["disable_collisions"] = joint.boolean(13);
+		}
+		if (hasVarintField(joint, 15)) {
+			result["limit_pose"] = poseName(joint.varint(15));
+		}
+		return result;
+	}
+
+	json convertDistanceJoint(const Proto::Message& joint, int distanceIndex) const {
+		json result = json::object();
+		if (hasMessageField(joint, 1)) {
+			result["name"] = joint.string(1);
+		}
+		if (hasVarintField(joint, 2)) {
+			result["body_a"] = joint.varint(2);
+		}
+		if (hasVarintField(joint, 3)) {
+			result["body_b"] = joint.varint(3);
+		}
+		if (hasMessageField(joint, 4)) {
+			result["anchor_a"] = completeVector(joint.message(4));
+		}
+		if (hasMessageField(joint, 5)) {
+			result["anchor_b"] = completeVector(joint.message(5));
+		}
+		putScalar(result, "min_distance", 4, distanceIndex, 20, joint, 6);
+		putScalar(result, "max_distance", 4, distanceIndex, 21, joint, 7);
+		if (hasMessageField(joint, 8)) {
+			const auto stiffness = joint.message(8);
+			json spring = json::object();
+			spring["type"] = "STIFFNESS";
+			putScalar(spring, "stiffness", 4, distanceIndex, 24, stiffness, 1);
+			putScalar(spring, "damping", 4, distanceIndex, 25, stiffness, 2);
+			result["spring"] = std::move(spring);
+		}
+		else if (hasMessageField(joint, 9)) {
+			const auto frequency = joint.message(9);
+			json spring = json::object();
+			spring["type"] = "FREQUENCY";
+			putScalar(spring, "frequency_hz", 4, distanceIndex, 22, frequency, 1);
+			putScalar(spring, "damping_ratio", 4, distanceIndex, 23, frequency, 2);
+			result["spring"] = std::move(spring);
+		}
+		putBoolScalar(result, "active", 4, distanceIndex, 1, joint, 11);
+		if (hasVarintField(joint, 10)) {
+			result["disable_collisions"] = joint.boolean(10);
+		}
+		return result;
+	}
+
+	std::set<std::string>& m_warnings;
+	ProgramWriter m_program;
+	std::map<std::string, SourceSlot> m_sources;
+};
+
 }
 
 bool YSMParserV4::isContainer(const char* data, size_t size) {
@@ -444,6 +856,11 @@ std::string YSMParserV4::writeImage(const std::vector<uint8_t>& data, std::strin
 			return addFile(basePath + ".png", encodePng(pixels.data(), w, h));
 		}
 		if (format == "WEBP") {
+			// Preserve author avatars byte-for-byte. Decoding WEBP to PNG here makes
+			// MxcCompile re-encode the avatar as AVIF, losing the original lossy bytes.
+			if (basePath.rfind("avatar/", 0) == 0) {
+				return addFile(basePath + ".webp", data);
+			}
 			int w = 0;
 			int h = 0;
 			uint8_t* pixels = WebPDecodeRGBA(data.data(), data.size(), &w, &h);
@@ -909,6 +1326,18 @@ json YSMParserV4::convertTarget(const Proto::Message& target, bool isPlayer, con
 	else if (!textures.empty()) {
 		entry["texture"] = textures[0];
 	}
+
+	if (isPlayer) {
+		for (const auto& [key, value] : modelData.mapEntries(4)) {
+			if (key != "main") {
+				m_warnings.insert("Skipped non-main physics definition '" + key + "'");
+				continue;
+			}
+			const Proto::Message physics(value.message(2));
+			PhysicsRestorer restorer(physics, m_warnings);
+			entry["physics"] = addJson("physics/" + sanitizeSegment(key) + ".json", restorer.convert(physics));
+		}
+	}
 	return entry;
 }
 
@@ -1001,7 +1430,9 @@ json YSMParserV4::convertProperties(const Proto::Message& info, const Proto::Mes
 			formJson["title"] = form.string(2);
 			formJson["description"] = form.string(3);
 			const std::string write = program(form.message(9), Molang::Style::Instructions);
-			formJson["value"] = write == "return;" ? std::string("0") : program(form.message(4), Molang::Style::Expression);
+			// Action-only radio forms have an empty `value` (write program is a bare `return;`).
+			// Emitting "0" makes the compiler treat `value` as an assignment target and degrade labels.
+			formJson["value"] = write == "return;" ? std::string() : program(form.message(4), Molang::Style::Expression);
 			formJson["step"] = jsonFloat(cleanNumber(form.f32(5)));
 			formJson["min"] = jsonFloat(cleanNumber(form.f32(6)));
 			formJson["max"] = jsonFloat(cleanNumber(form.f32(7)));
