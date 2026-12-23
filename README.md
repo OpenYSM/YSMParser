@@ -30,13 +30,13 @@ https://github.com/user-attachments/assets/3485f424-c715-4d65-a35a-d57bd46d82a8
 
 ### 功能
 
-- 支援全部格式版本
+- 支持全部格式版本
 - 当模型仅保存顶点/法线/UV 时，自动还原BlockBench的 origin、size、pivot、rotation与各面uv字段
 - 还原工程文件： `models`、`animations`、`controller`、`textures`、`sounds`、`lang`、`avatar`、`ysm.json`
 
 #### 格式支持
 
-| 格式 | 支援 |
+| 格式 | 支持 |
 |------|------|
 | V1 | ✅ |
 | V2 | ✅ |
@@ -46,11 +46,11 @@ https://github.com/user-attachments/assets/3485f424-c715-4d65-a35a-d57bd46d82a8
 | V3 (`format` ≥ 26) | ✅ |
 | V3 (`format` ≥ 32) | ✅ |
 
-### 教学
+### 使用
 
-1. 构建或者[下载](https://github.com/OpenYSM/YSMParser/releases)符合您的作业系统的可执行文件
+1. 构建或者[下载](https://github.com/OpenYSM/YSMParser/releases)符合您的操作系统的可执行文件
 2. 创建一个输入目录，将所有需要解密的.ysm文件放入
-3. 运行命令列
+3. 运行命令行
 
 ```bash
 YSMParser -i <输入目录> -o <输出目录> [-v] [-j <线程数>]
